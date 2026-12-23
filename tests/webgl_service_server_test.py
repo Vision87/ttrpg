@@ -1,17 +1,99 @@
 import json
 import threading
 from functools import partial
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 import zlib
+
+import pytest
 
 from clients.creation_service import CharacterCreationApplication
 from clients.portrait_generation import GeneratedImage
 from tools.serve_webgl import CharacterServiceWebGLHandler
+
+
+def test_map_model_timeout_is_configurable() -> None:
+    from tools.serve_webgl import main
+
+    args = [
+        "serve_webgl.py", "--map-ollama-model", "local-model",
+        "--acknowledge-map-ollama-local-only", "--map-ollama-timeout", "900",
+    ]
+    with patch("sys.argv", args), \
+         patch("tools.serve_webgl.OllamaMapVision") as vision, \
+         patch("tools.serve_webgl.CharacterCreationApplication"), \
+         patch("tools.serve_webgl.ThreadingHTTPServer"):
+        main()
+    assert vision.call_args.kwargs["timeout_seconds"] == 900
+
+
+def test_text_model_requires_local_only_acknowledgment() -> None:
+    from tools.serve_webgl import main
+
+    args = ["serve_webgl.py", "--text-ollama-model", "text-model"]
+    with patch("sys.argv", args), pytest.raises(SystemExit):
+        main()
+
+
+def test_runner_reports_missing_required_model() -> None:
+    from tools.run_platform import ensure_ollama
+
+    with patch("tools.run_platform.get_json", return_value={"models": []}), \
+         pytest.raises(RuntimeError, match="qwen3:14b"):
+        ensure_ollama(("qwen3:14b",), pull_models=False)
+
+
+def test_text_model_is_configured_separately() -> None:
+    from tools.serve_webgl import main
+
+    args = [
+        "serve_webgl.py", "--text-ollama-model", "text-model",
+        "--blueprint-ollama-model", "qwen3:8b",
+        "--acknowledge-text-ollama-local-only", "--text-ollama-timeout", "850",
+    ]
+    with patch("sys.argv", args), \
+         patch("tools.serve_webgl.OllamaTextAnalysis") as text_model, \
+         patch("tools.serve_webgl.CharacterCreationApplication"), \
+         patch("tools.serve_webgl.ThreadingHTTPServer"):
+        main()
+    assert text_model.call_args.args[1] == "text-model"
+    assert text_model.call_args.kwargs["timeout_seconds"] == 850
+    assert text_model.call_args.kwargs["local_only_acknowledged"] is True
+    assert text_model.call_args.kwargs["blueprint_layout_model"] == "qwen3:8b"
+
+
+def test_blueprint_model_defaults_to_qwen3_14b() -> None:
+    from tools.serve_webgl import main
+
+    args = [
+        "serve_webgl.py", "--text-ollama-model", "text-model",
+        "--acknowledge-text-ollama-local-only",
+    ]
+    with patch("sys.argv", args), \
+         patch("tools.serve_webgl.OllamaTextAnalysis") as text_model, \
+         patch("tools.serve_webgl.CharacterCreationApplication"), \
+         patch("tools.serve_webgl.ThreadingHTTPServer"):
+        main()
+    assert text_model.call_args.kwargs["blueprint_layout_model"] == "qwen3:14b"
+
+
+def test_asset_model_requires_acknowledgment_and_uses_configured_default() -> None:
+    from tools.serve_webgl import main
+
+    args = ["serve_webgl.py", "--acknowledge-asset-ollama-local-only"]
+    with patch("sys.argv", args), \
+         patch("tools.serve_webgl.OllamaAssetGenerator") as asset_model, \
+         patch("tools.serve_webgl.CharacterCreationApplication"), \
+         patch("tools.serve_webgl.ThreadingHTTPServer"):
+        main()
+    assert asset_model.call_args.args[1] == "llama3.1:8b-instruct-q4_K_M"
+    assert asset_model.call_args.kwargs["local_only_acknowledged"] is True
 
 
 def _png_image() -> bytes:
@@ -75,6 +157,24 @@ def test_webgl_server_serves_api_static_files_and_gzip_headers() -> None:
                 assert response.headers["Content-Encoding"] == "gzip"
                 assert response.headers["Content-Type"] == "application/javascript"
 
+            create_request = Request(
+                f"{base_url}/api/drafts",
+                data=json.dumps(
+                    {"ruleset_id": "dnd35-core", "name": "Delete over HTTP"}
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(create_request) as response:
+                draft_id = json.loads(response.read())["draft"]["id"]
+            delete_request = Request(
+                f"{base_url}/api/drafts/{draft_id}",
+                method="DELETE",
+            )
+            with urlopen(delete_request) as response:
+                assert response.status == 200
+                assert json.loads(response.read()) == {"deleted": draft_id}
+
             request = Request(
                 f"{base_url}/api/drafts",
                 data=b"{broken",
@@ -88,6 +188,70 @@ def test_webgl_server_serves_api_static_files_and_gzip_headers() -> None:
                 assert json.loads(error.read())["error"]["code"] == "invalid-json"
             else:
                 raise AssertionError("expected malformed JSON request to fail")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+def test_webgl_server_allows_larger_adventure_ingestion_requests() -> None:
+    class EchoApplication:
+        def handle(self, method, path, payload):
+            return 200, {"text_length": len(payload["text"])}
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "index.html").write_text("<html>demo</html>")
+        handler = partial(
+            CharacterServiceWebGLHandler,
+            directory=str(root),
+            application=EchoApplication(),
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        payload = json.dumps({"text": "x" * 1_100_000}).encode()
+        try:
+            ingest = Request(
+                f"{base_url}/api/rulesets/dnd35-core/adventures/ingest",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(ingest) as response:
+                assert response.status == 200
+                assert json.loads(response.read())["text_length"] == 1_100_000
+
+            ingest_job = Request(
+                f"{base_url}/api/rulesets/dnd35-core/adventures/ingest/jobs",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(ingest_job) as response:
+                assert response.status == 200
+                assert json.loads(response.read())["text_length"] == 1_100_000
+
+            retry = Request(
+                f"{base_url}/api/rulesets/dnd35-core/adventures/id/analyze-maps/jobs",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(retry) as response:
+                assert response.status == 200
+                assert json.loads(response.read())["text_length"] == 1_100_000
+
+            connection = HTTPConnection("127.0.0.1", server.server_port)
+            connection.putrequest("POST", "/api/drafts")
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(len(payload)))
+            connection.endheaders()
+            response = connection.getresponse()
+            assert response.status == 413
+            assert json.loads(response.read())["error"]["code"] == "request-too-large"
+            connection.close()
         finally:
             server.shutdown()
             server.server_close()

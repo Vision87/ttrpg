@@ -608,6 +608,7 @@ def validate_creation_flow(
                     "category",
                     "definition_type",
                     "multiple",
+                    "max_selections",
                     "skill_selection",
                 },
                 "text": {"target", "minimum_length", "maximum_length"},
@@ -732,6 +733,21 @@ def validate_creation_flow(
                 ):
                     raise DefinitionValidationError(
                         f"{field_path}.multiple must be boolean"
+                    )
+                max_selections = field_data.get("max_selections")
+                if max_selections is not None and (
+                    isinstance(max_selections, bool)
+                    or not isinstance(max_selections, int)
+                    or max_selections < 1
+                ):
+                    raise DefinitionValidationError(
+                        f"{field_path}.max_selections must be a positive integer"
+                    )
+                if max_selections is not None and not field_data.get(
+                    "multiple", False
+                ):
+                    raise DefinitionValidationError(
+                        f"{field_path}.max_selections requires multiple choices"
                     )
                 skill_selection = field_data.get("skill_selection")
                 if skill_selection is not None and (

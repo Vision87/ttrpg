@@ -4,6 +4,20 @@ from pathlib import Path
 ROOT = Path("UnityClient")
 
 
+def test_pdf_map_analysis_polls_each_minute_until_terminal_status() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    assert "private const float MapAnalysisPollIntervalSeconds = 60f;" in creator
+    for method, next_method in (
+        ("private IEnumerator IngestAdventurePdf", "private void AddAdventure"),
+        ("private IEnumerator RetryJourneyMapAnalysis", "private void DrawReviewSaveControls"),
+    ):
+        body = creator.split(method, 1)[1].split(next_method, 1)[0]
+        assert "while (!string.IsNullOrEmpty(jobId))" in body
+        assert "new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds)" in body
+        assert 'result.status == "running"' in body
+        assert "continue;" in body
+
+
 def test_unity_client_contract_files_exist() -> None:
     expected = [
         ROOT / "Assets/Scripts/SessionDtos.cs",
@@ -119,6 +133,182 @@ def test_appearance_color_rows_fit_narrow_and_wide_preview_panels() -> None:
         texture_height = min(240, max(80, panel_height * 0.34))
         appearance_height = max(60, panel_height - texture_height - 116)
         assert texture_height + appearance_height + 116 <= panel_height
+
+
+def test_saved_draft_entry_follows_ruleset_selection() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    ruleset_screen = creator.split("private void DrawRulesets()", 1)[1].split(
+        "private IEnumerator LoadFlow", 1
+    )[0]
+    creation_options_screen = creator.split(
+        "private void DrawTemplateSelection()", 1
+    )[1].split("private IEnumerator CreateDraft", 1)[0]
+
+    assert "Resume a saved draft" not in ruleset_screen
+    assert "Resume a saved draft" in creation_options_screen
+    assert "StartCoroutine(LoadDraftList());" in creation_options_screen
+
+
+def test_journey_entry_precedes_ruleset_back_and_opens_journey_screen() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    creation_options_screen = creator.split(
+        "private void DrawTemplateSelection()", 1
+    )[1].split("private IEnumerator CreateDraft", 1)[0]
+
+    assert creation_options_screen.index("Choose the journey") < (
+        creation_options_screen.index("Back to rulesets")
+    )
+    assert creation_options_screen.index("Choose the journey") < (
+        creation_options_screen.index("foreach (var template in flow.templates")
+    )
+    assert "StartCoroutine(LoadAdventures());" in creation_options_screen
+    assert "Journeys," in creator
+    assert "case ClientScreen.Journeys:" in creator
+
+
+def test_journey_screen_loads_only_selected_ruleset_adventures() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    load_adventures = creator.split("private IEnumerator LoadAdventures()", 1)[1].split(
+        "private void DrawJourneys", 1
+    )[0]
+    journey_screen = creator.split("private void DrawJourneys()", 1)[1].split(
+        "private IEnumerator CreateDraft", 1
+    )[0]
+
+    assert '"/adventures"' in load_adventures
+    assert "adventure.ruleset_id == selectedRulesetId" in load_adventures
+    assert '"Required level: "' in journey_screen
+    assert '"Party size: "' in journey_screen
+    assert "adventure.presentation" in journey_screen
+    assert '"Read journey text"' in journey_screen
+
+
+def test_journey_ingestion_and_party_roster_are_connected() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    dtos = (ROOT / "Assets/Scripts/SessionDtos.cs").read_text()
+    file_picker = (
+        ROOT / "Assets/Plugins/WebGL/AdventureFilePicker.jslib"
+    ).read_text()
+    journey_screen = creator.split("private void DrawJourneys()", 1)[1].split(
+        "private IEnumerator CreateDraft", 1
+    )[0]
+    party_screen = creator.split("private void DrawAdventureParty()", 1)[1].split(
+        "private IEnumerator StartBoardSession()", 1
+    )[0]
+
+    assert "Add journey from text or PDF" in journey_screen
+    assert "IngestAdventureText()" in creator
+    assert "OnAdventurePdfSelected" in creator
+    assert "/adventures/ingest" in creator
+    assert "/party" in creator
+    assert "ClientScreen.Party" in creator
+    assert "System-controlled NPC" in party_screen
+    assert "npc.player_controlled" in party_screen
+    assert "class IngestAdventurePdfRequestDto" in dtos
+    assert "class AdventurePartyDto" in dtos
+    assert 'input.accept = ".pdf,application/pdf"' in file_picker
+    assert "document.body.appendChild(input)" in file_picker
+    assert "input.showPicker()" in file_picker
+    assert "SendMessage(gameObjectName, callbackMethod" in file_picker
+
+
+def test_journey_map_review_connects_preview_and_edits() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    dtos = (ROOT / "Assets/Scripts/SessionDtos.cs").read_text()
+    assert '"/locations/" + Uri.EscapeDataString(locationId) + "/image"' in creator
+    assert "DrawMapPreview(location)" in creator
+    assert "ReplaceReviewGrid(location)" in creator
+    assert "cell.kind = reviewPaintKind" in creator
+    assert "location.entry_anchor = new MapPointDto" in creator
+    assert "destination_entry = new MapPointDto" in creator
+    assert 'SendRequest("PUT", path, JsonUtility.ToJson(body)' in creator
+    assert "class AdventureReviewRequestDto" in dtos
+
+
+def test_journey_session_renders_tiles_and_uses_authoritative_actions() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    projection = (ROOT / "Assets/Scripts/SessionProjection.cs").read_text()
+    dtos = (ROOT / "Assets/Scripts/SessionDtos.cs").read_text()
+    assert "StartCoroutine(StartJourneySession());" in creator
+    assert '"/api/journey-sessions/"' in creator
+    assert 'JourneyAction("transition"' in creator
+    assert 'JourneyAction("move"' in creator
+    assert "tacticalProjection?.Render(envelope)" in creator
+    assert "immersiveProjection?.Render(envelope)" in creator
+    assert "envelope.snapshot.tilemap?.tiles" in projection
+    assert "renderedTiles.Clear()" in projection
+    assert "envelope.snapshot.scene_components" in projection
+    assert "Resources.Load<GameObject>(component.resource)" in projection
+    assert "class ProceduralMeshDto" in dtos
+
+
+def test_saved_draft_list_filters_by_selected_ruleset() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    load_draft_list = creator.split("private IEnumerator LoadDraftList()", 1)[1].split(
+        "private void DrawDraftList", 1
+    )[0]
+
+    assert "string selectedRulesetId = selectedRuleset.id;" in load_draft_list
+    assert "saved.ruleset_id == selectedRulesetId" in load_draft_list
+    assert "savedDrafts = matchingDrafts.ToArray();" in load_draft_list
+
+
+def test_saved_draft_empty_state_names_selected_ruleset() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    draft_list = creator.split("private void DrawDraftList()", 1)[1].split(
+        "private IEnumerator ResumeDraft", 1
+    )[0]
+
+    assert '"No saved drafts for " + selectedRuleset.name + "."' in draft_list
+
+
+def test_saved_draft_back_returns_to_selected_game_options() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    draft_list = creator.split("private void DrawDraftList()", 1)[1].split(
+        "private IEnumerator ResumeDraft", 1
+    )[0]
+
+    assert 'CreationUiStyles.TertiaryButton("Back to creation options")' in draft_list
+    assert "screen = ClientScreen.Templates;" in draft_list
+
+
+def test_journey_and_draft_deletion_share_centered_confirmation() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    draft_list = creator.split("private void DrawDraftList()", 1)[1].split(
+        "private IEnumerator ResumeDraft", 1
+    )[0]
+    journey_list = creator.split("private void DrawJourneys()", 1)[1].split(
+        "private static bool DeleteItemButton", 1
+    )[0]
+    modal = creator.split("private void DrawDeletionModal()", 1)[1].split(
+        "private IEnumerator DeleteAdventure", 1
+    )[0]
+
+    assert "GUILayout.BeginHorizontal();" in draft_list
+    assert 'DeleteItemButton("Delete draft")' in draft_list
+    assert 'DeleteItemButton("Delete journey")' in journey_list
+    assert "pendingDeleteId = saved.id;" in draft_list
+    assert "pendingDeleteId = adventure.id;" in journey_list
+    assert "(Screen.width - width) / 2f" in modal
+    assert "(Screen.height - height) / 2f" in modal
+    assert 'CreationUiStyles.TertiaryButton("Cancel")' in modal
+    assert 'CreationUiStyles.TertiaryButton("Delete")' in modal
+    assert "DeleteAdventure(id) : DeleteDraft(id)" in modal
+
+
+def test_saved_draft_delete_keeps_row_on_failure_and_removes_it_on_success() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    delete_draft = creator.split("private IEnumerator DeleteDraft(string id)", 1)[1].split(
+        "private RulesetOptionDto FindRuleset", 1
+    )[0]
+
+    assert '"DELETE"' in delete_draft
+    assert '"/api/drafts/" + Uri.EscapeDataString(id)' in delete_draft
+    assert "if (!IsSuccess(status))" in delete_draft
+    assert "SetError(response);" in delete_draft
+    assert delete_draft.index("if (!IsSuccess(status))") < delete_draft.index(
+        "savedDrafts = remainingDrafts.ToArray();"
+    )
 
 
 def test_unity_client_renders_package_flows_and_ruleset_themes_generically() -> None:
@@ -320,7 +510,7 @@ def test_feat_detail_pane_separates_inspection_from_selection() -> None:
     assert "IsAbilityId(prerequisite.rule)" in requirement_status
     assert "UiLayout.CurrentDensity.SideBySide" in browsing
     assert "GUILayout.BeginHorizontal();" in browsing
-    assert "DrawInspectedFeat(visibleOptions, selected)" in browsing
+    assert "DrawInspectedFeat(field, visibleOptions, selected)" in browsing
     assert "GUILayout.BeginScrollView" not in detail
     assert "WrappedDetailStyle()" in detail
 
@@ -811,3 +1001,22 @@ def test_character_turntable_preview_contract() -> None:
     assert "hipsBone.localScale = hipsScale;" in assembler
     assert "ApplySlice" in assembler
     assert "ApplyProp" in assembler
+
+
+def test_asset_turntable_preview_contract() -> None:
+    creator = (ROOT / "Assets/Scripts/CharacterCreationClient.cs").read_text()
+    assert "AssetTurntablePreview assetTurntablePreview;" in creator
+    assert "EnsureAssetTurntablePreview" in creator
+    assert "DrawAssetProposalPreviewOverlay" in creator
+    assert "OpenAssetPreviewModal" in creator
+    assert "CloseAssetPreviewModal" in creator
+
+    preview = (ROOT / "Assets/Scripts/AssetTurntablePreview.cs").read_text()
+    assert "public class AssetTurntablePreview : MonoBehaviour" in preview
+    assert "RenderTexture" in preview
+    assert "DisplayMesh(ProceduralMeshDto meshDto, string propName)" in preview
+    assert 'Resources.Load<Shader>("LowPolyPalette")' in preview
+    assert "No compatible shader is available for the procedural asset preview" in preview
+    assert "OnDrag" in preview
+    assert "OnZoom" in preview
+    assert "Cleanup" in preview

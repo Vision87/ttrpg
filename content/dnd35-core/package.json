@@ -56,7 +56,7 @@
       {
         "id": "feats",
         "label": "Feats",
-        "fields": [{"id": "feats", "label": "Feats", "type": "choice", "category": "feats", "definition_type": "feat", "multiple": true}]
+        "fields": [{"id": "feats", "label": "Feats", "type": "choice", "category": "feats", "definition_type": "feat", "multiple": true, "max_selections": 1}]
       },
       {
         "id": "equipment",

@@ -9,11 +9,14 @@ from quest.model import (
     SynthesizedBoard,
     Tile,
 )
+from quest.map_grid import validate_map_grid
 
 
 def synthesize_board(
     manifest: IntermediateSceneManifest,
     ruleset_definitions: dict[str, dict[str, Any]] | None = None,
+    *,
+    location: dict[str, Any] | None = None,
 ) -> SynthesizedBoard:
     """Transform an IntermediateSceneManifest into a concrete tactical board."""
     defs = ruleset_definitions or {}
@@ -106,6 +109,52 @@ def synthesize_board(
 
     # 4. Entry anchors
     entry_anchors = [dict(ep) for ep in manifest.entry_points]
+    fallback_reason = None
+    if location is not None:
+        if location.get("status") != "accepted":
+            fallback_reason = "Map geometry has not been accepted"
+        else:
+            try:
+                source = location.get("source")
+                if not isinstance(source, dict):
+                    raise ValueError("Map source is missing")
+                grid = validate_map_grid(
+                    location.get("grid"), source.get("width"), source.get("height")
+                )
+            except ValueError as error:
+                fallback_reason = f"Accepted map geometry is invalid: {error}"
+            else:
+                kinds = {
+                    "floor": ("stone_floor", True, False),
+                    "wall": ("stone_wall", False, True),
+                    "door": ("door", True, False),
+                    "water": ("water", False, False),
+                    "obstacle": ("obstacle", False, False),
+                    "void": ("void", False, False),
+                }
+                tiles = {}
+                light_zones = {}
+                for cell in grid.cells:
+                    terrain, walkable, blocks_vision = kinds[cell.kind]
+                    key = f"{cell.x},{cell.y}"
+                    tiles[key] = Tile(
+                        x=cell.x, y=cell.y, terrain=terrain, walkable=walkable,
+                        blocks_vision=blocks_vision, cover="full" if blocks_vision else "none",
+                    )
+                    light_zones[key] = "bright"
+                max_x, max_y = grid.width, grid.height
+                entry_anchors = []
+                anchor = location.get("entry_anchor")
+                if anchor is not None:
+                    if (
+                        not isinstance(anchor, dict)
+                        or type(anchor.get("x")) is not int
+                        or type(anchor.get("y")) is not int
+                        or (tile := tiles.get(f'{anchor["x"]},{anchor["y"]}')) is None
+                        or not tile.walkable
+                    ):
+                        raise ValueError("Location entry anchor must be a walkable map tile")
+                    entry_anchors = [{"x": anchor["x"], "y": anchor["y"]}]
 
     return SynthesizedBoard(
         board_id=f"board-{manifest.quest_id}",
@@ -116,4 +165,5 @@ def synthesize_board(
         triggers=triggers,
         entry_anchors=entry_anchors,
         light_zones=light_zones,
+        fallback_reason=fallback_reason,
     )

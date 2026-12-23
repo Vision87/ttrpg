@@ -6,6 +6,11 @@ from quest.synthesizer import synthesize_board
 from session.runtime import AutonomousDirectorController, GMController, PlayerController, Session
 from session.sync import apply_events, events_after
 from session.tactical_ai import ReactiveTacticalAI
+from pathlib import Path
+import json
+
+from campaign.party import templates_from_package
+from clients.creation_service import CharacterCreationApplication
 
 SOLO_QUEST_FIXTURE = """
 # Quest: Crypt of the Forgotten
@@ -256,3 +261,91 @@ def test_e2e_multi_user_session_synchronization_and_fog_of_war() -> None:
         events_after(session.events, 0),
     )
     assert synced_state["hero-p1"]["position"] == {"x": 2, "y": 1}
+
+
+def test_journey_session_launch_and_reviewed_transitions_preserve_party(tmp_path) -> None:
+    app = CharacterCreationApplication(Path.cwd(), tmp_path)
+    manifest, _, _ = app._resolve_ruleset("dnd35-core")
+    character = templates_from_package(manifest, ruleset_id="dnd35-core")[0].apply(
+        character_id="hero", name="Hero"
+    )
+    app.store.save_character(character)
+    _, payload = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {
+        "text": "# Quest: Test\nParty Size: 2\n## Area 1: Room\nDimensions: 6x6"
+    })
+    adventure = payload["adventure"]
+    adventure["locations"] = [{
+        "id": "map1", "name": "First floor", "status": "pending_review",
+        "source": {"width": 100, "height": 100}, "grid": None,
+        "entry_anchor": None, "links": [],
+    }]
+    record = tmp_path / "adventures" / "dnd35-core" / (adventure["id"] + ".json")
+    record.write_text(json.dumps(adventure))
+    route = f'/api/rulesets/dnd35-core/adventures/{adventure["id"]}'
+    grid = {
+        "width": 3, "height": 3, "bounds": [0, 0, 100, 100], "confidence": 0.8,
+        "cells": [{"x": x, "y": y, "kind": "floor", "confidence": 0.8}
+                  for y in range(3) for x in range(3)],
+    }
+    status, _ = app.handle("PUT", route + "/review", {
+        "starting_location": "map1",
+        "locations": [{"id": "map1", "status": "accepted", "has_grid": True, "grid": grid,
+                       "has_entry": True, "entry_anchor": {"x": 0, "y": 0},
+                       "links": [{"source": {"x": 1, "y": 0}, "destination_location": "narrative",
+                                  "destination_entry": {"x": 1, "y": 1}}]}],
+        "fallback": {"has_entry": True, "entry_anchor": {"x": 1, "y": 1},
+                     "links": [{"source": {"x": 1, "y": 1}, "destination_location": "map1",
+                                "destination_entry": {"x": 0, "y": 0}}]},
+    })
+    assert status == 200
+    status, assembled = app.handle("POST", route + "/party", {"character_id": "hero"})
+    assert status == 200
+    status, started = app.handle("POST", route + "/start", {"character_id": "hero"})
+    assert status == 200
+    snapshot = started["snapshot"]
+    session_id = snapshot["session_id"]
+    assert snapshot["location_id"] == "map1"
+    assert [member["id"] for member in snapshot["entities"]] == [
+        "hero", assembled["party"]["npcs"][0]["id"]
+    ]
+    assert len(snapshot["tilemap"]["tiles"]) == 9
+    session_route = "/api/journey-sessions/" + session_id
+    status, _ = app.handle("POST", session_route + "/transition", {"index": 0})
+    assert status == 400
+    assert app.handle("GET", session_route)[1] == started
+    status, moved = app.handle("POST", session_route + "/move", {"position": {"x": 1, "y": 0}})
+    assert status == 200 and moved["snapshot"]["entities"][0]["position"] == {"x": 1, "y": 0}
+    app._journey_sessions[session_id].party[0]["hit_points"] = 7
+    status, arrived = app.handle("POST", session_route + "/transition", {"index": 0})
+    assert status == 200 and arrived["snapshot"]["location_id"] == "narrative"
+    assert arrived["snapshot"]["entities"][0]["hit_points"] == 7
+    assert len(arrived["snapshot"]["tilemap"]["tiles"]) == 36
+    assert [entity["id"] for entity in arrived["snapshot"]["entities"]] == [
+        entity["id"] for entity in snapshot["entities"]
+    ]
+    status, returned = app.handle("POST", session_route + "/transition", {"index": 0})
+    assert status == 200 and returned["snapshot"]["location_id"] == "map1"
+    assert returned["snapshot"]["entities"][0]["hit_points"] == 7
+    app._journey_sessions[session_id].adventure["locations"][0]["links"][0]["destination_location"] = "missing"
+    status, moved = app.handle("POST", session_route + "/move", {"position": {"x": 1, "y": 0}})
+    assert status == 200
+    status, error = app.handle("POST", session_route + "/transition", {"index": 0})
+    assert status == 400
+    assert "missing" in error["error"]["message"]
+    assert app.handle("GET", session_route)[1] == moved
+
+
+def test_journey_requires_reviewed_start_and_walkable_party_positions(tmp_path) -> None:
+    app = CharacterCreationApplication(Path.cwd(), tmp_path)
+    manifest, _, _ = app._resolve_ruleset("dnd35-core")
+    character = templates_from_package(manifest, ruleset_id="dnd35-core")[0].apply(
+        character_id="hero", name="Hero"
+    )
+    app.store.save_character(character)
+    _, payload = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {
+        "text": "# Quest: No rooms"
+    })
+    route = f'/api/rulesets/dnd35-core/adventures/{payload["adventure"]["id"]}'
+    assert app.handle("POST", route + "/party", {"character_id": "hero"})[0] == 200
+    status, error = app.handle("POST", route + "/start", {"character_id": "hero"})
+    assert status == 400 and "starting location" in error["error"]["message"]

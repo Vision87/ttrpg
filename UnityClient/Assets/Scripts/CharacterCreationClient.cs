@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -12,6 +13,10 @@ public sealed class CharacterCreationClient : MonoBehaviour
         Loading,
         Rulesets,
         Templates,
+        Journeys,
+        MapReview,
+        JourneyText,
+        Party,
         Drafts,
         Editing,
         Review,
@@ -34,17 +39,76 @@ public sealed class CharacterCreationClient : MonoBehaviour
     private string inspectedFeatId = "";
     private string draftId = "";
     private string characterId = "";
+    private string adventureText = "";
+    private string adventurePdfPickerStatus = "";
     private bool requestInProgress;
+    private bool showAdventureIngestion;
+    private bool analyzingJourneyMaps;
+    private string journeyText = "";
+    private string journeyTextTitle = "";
+    private bool journeyTextComplete;
+    private int journeyTextOffset;
+    private readonly List<int> journeyTextPreviousOffsets = new List<int>();
+    private ClientScreen journeyTextReturnScreen;
     private bool savingAppearanceForPortrait;
     private bool generatingPortrait;
     private bool showOnlyEligibleFeats;
     private RulesetOptionDto[] rulesets = new RulesetOptionDto[0];
     private DraftRecordDto[] savedDrafts = new DraftRecordDto[0];
+    private AdventureOptionDto[] adventures = new AdventureOptionDto[0];
+    private AdventureOptionDto selectedAdventure;
+    private int selectedPartySize;
+    private AdventureOptionDto reviewAdventure;
+    private NarrativeFallbackDto reviewFallback;
+    private int reviewLocationIndex;
+    private int reviewDestinationIndex;
+    private Texture2D reviewMapImage;
+    private string reviewMapImageId = "";
+    private string[] reviewGridFields = new string[6];
+    private string reviewPaintKind = "floor";
+    private string reviewLinkSourceX = "0";
+    private string reviewLinkSourceY = "0";
+    private string reviewLinkEntryX = "0";
+    private string reviewLinkEntryY = "0";
+    private bool showBlueprintDetails;
+    private bool reviewingTextEvidence;
+    private readonly Dictionary<string, string> evidenceQuotes = new Dictionary<string, string>();
+    private string selectedBlueprintLocationId = "";
+    private SceneAssetReadinessDto sceneAssetReadiness;
+    private bool pollingSceneAssetJob;
+    private bool pollingSceneDraftJob;
+    private bool pollingRegenerationJob;
+    private string regenerationJobId = "";
+    private string regenerationStatus = "";
+    private string regenerationError = "";
+    private AdventurePartyDto assembledParty;
+    private SessionEnvelopeDto journeyEnvelope;
+    private bool immersiveJourneyView;
+    private bool savedJourneyCamera;
+    private Vector3 previousCameraPosition;
+    private Quaternion previousCameraRotation;
+    private bool previousCameraOrthographic;
+    private float previousCameraSize;
+    private string pendingDeleteId = "";
+    private string pendingDeleteName = "";
+    private bool pendingDeleteIsJourney;
     private RulesetOptionDto selectedRuleset;
     private RulesetFlowDto flow;
     private DraftResponseDto draft;
     private ThemeDto activeTheme;
     private Texture2D themeLogo;
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+    [DllImport("__Internal")]
+    private static extern void OpenAdventurePdfPicker(
+        string gameObjectName,
+        string callbackMethod);
+#endif
+
+    private const int MaxAdventurePdfBytes = 8 * 1024 * 1024;
+    private const float MapAnalysisPollIntervalSeconds = 60f;
+    private const int AdventureIngestionWindowId = 21473;
+    private const int DeletionWindowId = 21474;
     private Texture2D themeBackground;
     private Texture2D themePanel;
     private Texture2D themeControl;
@@ -95,6 +159,9 @@ public sealed class CharacterCreationClient : MonoBehaviour
     private TacticalProjection tacticalProjection;
     private ImmersiveProjection immersiveProjection;
     private CharacterTurntablePreview turntablePreview;
+    private AssetTurntablePreview assetTurntablePreview;
+    private bool assetPreviewModalOpen = false;
+    private int currentAssetProposalIndex = 0;
     private bool showExpanded3DPreview = false;
     private Vector2 scrollPosition;
     private Vector2 bodyScrollPosition;
@@ -190,6 +257,7 @@ public sealed class CharacterCreationClient : MonoBehaviour
 
     private void OnDestroy()
     {
+        CloseAssetPreviewModal();
         if (turntablePreview != null)
         {
             Destroy(turntablePreview.gameObject);
@@ -203,6 +271,367 @@ public sealed class CharacterCreationClient : MonoBehaviour
             }
         }
         generatedPortraitTextures.Clear();
+    }
+
+    private void DrawAdventureIngestionModal()
+    {
+        float width = Mathf.Min(680f, Screen.width - 32f);
+        float height = Mathf.Min(520f, Screen.height - 32f);
+        Color previousColor = GUI.color;
+        GUI.color = new Color(0f, 0f, 0f, 0.65f);
+        GUI.DrawTexture(
+            new Rect(0f, 0f, Screen.width, Screen.height),
+            Texture2D.whiteTexture);
+        GUI.color = previousColor;
+        var window = new Rect(
+            (Screen.width - width) / 2f,
+            (Screen.height - height) / 2f,
+            width,
+            height);
+        GUI.Window(
+            AdventureIngestionWindowId,
+            window,
+            DrawAdventureIngestionWindow,
+            "Add a journey");
+    }
+
+    private void DrawAdventureIngestionWindow(int windowId)
+    {
+        GUILayout.Label(
+            "Paste adventure text or choose a PDF up to 8 MiB.",
+            CreationUiStyles.Body);
+        adventureText = GUILayout.TextArea(
+            adventureText,
+            GUILayout.MinHeight(220f),
+            GUILayout.ExpandHeight(true));
+        if (!string.IsNullOrEmpty(adventurePdfPickerStatus))
+        {
+            GUILayout.Label(adventurePdfPickerStatus, CreationUiStyles.Status);
+        }
+        if (analyzingJourneyMaps)
+        {
+            GUILayout.Label("Importing PDF and analyzing maps locally; this may take several minutes.", CreationUiStyles.Status);
+        }
+        if (!string.IsNullOrEmpty(errorMessage))
+        {
+            GUILayout.Label(errorMessage, ErrorStyle());
+        }
+        GUILayout.BeginHorizontal();
+        bool wasEnabled = GUI.enabled;
+        GUI.enabled = wasEnabled && !requestInProgress && !analyzingJourneyMaps;
+        if (GUILayout.Button("Import text"))
+        {
+            StartCoroutine(IngestAdventureText());
+        }
+        if (GUILayout.Button("Choose PDF"))
+        {
+            OpenAdventurePdfFilePicker();
+        }
+        if (GUILayout.Button("Close"))
+        {
+            showAdventureIngestion = false;
+        }
+        GUI.enabled = wasEnabled;
+        GUILayout.EndHorizontal();
+        GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
+    }
+
+    private IEnumerator IngestAdventureText()
+    {
+        if (string.IsNullOrWhiteSpace(adventureText))
+        {
+            SetError("Enter adventure text before importing.");
+            yield break;
+        }
+        var request = new IngestAdventureTextRequestDto { text = adventureText };
+        yield return IngestAdventure(JsonUtility.ToJson(request));
+    }
+
+    private void OpenAdventurePdfFilePicker()
+    {
+        if (selectedRuleset == null)
+        {
+            SetError("Choose a game before importing an adventure.");
+            return;
+        }
+        errorMessage = "";
+        adventurePdfPickerStatus = "Opening PDF picker...";
+#if UNITY_WEBGL && !UNITY_EDITOR
+        OpenAdventurePdfPicker(gameObject.name, "OnAdventurePdfSelected");
+#else
+        adventurePdfPickerStatus = "";
+        SetError("PDF upload is available in the WebGL build.");
+#endif
+    }
+
+    public void OnAdventurePdfSelected(string result)
+    {
+        if (string.IsNullOrEmpty(result) ||
+            result.StartsWith("cancelled:", StringComparison.Ordinal))
+        {
+            adventurePdfPickerStatus = "";
+            return;
+        }
+        adventurePdfPickerStatus = "";
+        if (result.StartsWith("error:", StringComparison.Ordinal))
+        {
+            SetError(result.Substring("error:".Length));
+            return;
+        }
+        if (!showAdventureIngestion)
+        {
+            return;
+        }
+        int maxEncodedLength = 4 * ((MaxAdventurePdfBytes + 2) / 3);
+        if (result.Length > maxEncodedLength)
+        {
+            SetError("Adventure PDFs must be 8 MiB or smaller.");
+            return;
+        }
+        StartCoroutine(
+            IngestAdventurePdf(
+                JsonUtility.ToJson(
+                    new IngestAdventurePdfRequestDto { pdf_base64 = result })));
+    }
+
+    public void OnJourneyRetryPdfSelected(string result)
+    {
+        adventurePdfPickerStatus = "";
+        if (string.IsNullOrEmpty(result) || result.StartsWith("cancelled:", StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (result.StartsWith("error:", StringComparison.Ordinal))
+        {
+            SetError(result.Substring("error:".Length));
+            return;
+        }
+        if (screen != ClientScreen.MapReview || reviewAdventure == null)
+        {
+            return;
+        }
+        int maxEncodedLength = 4 * ((MaxAdventurePdfBytes + 2) / 3);
+        if (result.Length > maxEncodedLength)
+        {
+            SetError("Adventure PDFs must be 8 MiB or smaller.");
+            return;
+        }
+        StartCoroutine(RetryJourneyMapAnalysis(
+            JsonUtility.ToJson(new IngestAdventurePdfRequestDto { pdf_base64 = result })));
+    }
+
+    private IEnumerator IngestAdventure(string requestBody)
+    {
+        if (selectedRuleset == null)
+        {
+            SetError("Choose a game before importing an adventure.");
+            yield break;
+        }
+        string rulesetId = selectedRuleset.id;
+        bool imported = false;
+        yield return SendRequest(
+            "POST",
+            "/api/rulesets/" + Uri.EscapeDataString(rulesetId) + "/adventures/ingest",
+            requestBody,
+            (status, response) =>
+            {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                var result = JsonUtility.FromJson<AdventureIngestResponseDto>(response);
+                if (result == null || result.adventure == null)
+                {
+                    SetError("The service returned an invalid adventure.");
+                    return;
+                }
+                ApplyImportedAdventure(result.adventure);
+                imported = true;
+            });
+        if (!imported && string.IsNullOrEmpty(errorMessage))
+        {
+            SetError("The adventure could not be imported.");
+        }
+    }
+
+    private void ApplyImportedAdventure(AdventureOptionDto adventure)
+    {
+        AddAdventure(adventure);
+        selectedAdventure = adventure;
+        selectedPartySize = adventure.party_size;
+        assembledParty = null;
+        showAdventureIngestion = false;
+        adventureText = "";
+        screen = ClientScreen.Templates;
+    }
+
+    private IEnumerator IngestAdventurePdf(string requestBody)
+    {
+        if (selectedRuleset == null)
+        {
+            SetError("Choose a game before importing an adventure.");
+            yield break;
+        }
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/ingest/jobs";
+        analyzingJourneyMaps = true;
+        string jobId = null;
+        yield return SendRequest("POST", path, requestBody, (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(string.IsNullOrEmpty(response) ? "Unable to start PDF import; check the local service connection." : response);
+                return;
+            }
+            MapAnalysisJobDto job = JsonUtility.FromJson<MapAnalysisJobDto>(response);
+            if (job == null || string.IsNullOrEmpty(job.job_id))
+            {
+                SetError("The service returned an invalid PDF import job.");
+                return;
+            }
+            jobId = job.job_id;
+        });
+        while (!string.IsNullOrEmpty(jobId))
+        {
+            yield return new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds);
+            MapAnalysisJobDto result = null;
+            bool requestFailed = false;
+            yield return SendRequest("GET", path + "/" + Uri.EscapeDataString(jobId), null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(string.IsNullOrEmpty(response) ? "Unable to check PDF import; check the local service connection." : response);
+                    requestFailed = true;
+                    return;
+                }
+                result = JsonUtility.FromJson<MapAnalysisJobDto>(response);
+            });
+            if (requestFailed)
+            {
+                break;
+            }
+            if (result == null || string.IsNullOrEmpty(result.status))
+            {
+                SetError("The service returned an invalid PDF import status.");
+                break;
+            }
+            if (result.status == "running")
+            {
+                continue;
+            }
+            if (result.status == "failed")
+            {
+                SetError(string.IsNullOrEmpty(result.message) ? "PDF import failed." : result.message);
+                break;
+            }
+            if (result.status != "complete" || result.adventure == null)
+            {
+                SetError("The service returned an invalid PDF import result.");
+                break;
+            }
+            ApplyImportedAdventure(result.adventure);
+            break;
+        }
+        analyzingJourneyMaps = false;
+    }
+
+    private void AddAdventure(AdventureOptionDto adventure)
+    {
+        var updated = new List<AdventureOptionDto>();
+        foreach (var existing in adventures)
+        {
+            if (existing != null && existing.id != adventure.id)
+            {
+                updated.Add(existing);
+            }
+        }
+        updated.Add(adventure);
+        adventures = updated.ToArray();
+    }
+
+    private IEnumerator AssembleAdventureParty()
+    {
+        assembledParty = null;
+        if (selectedAdventure == null || selectedRuleset == null ||
+            string.IsNullOrEmpty(characterId))
+        {
+            SetError("Choose a journey and save a primary character first.");
+            yield break;
+        }
+        string request = selectedAdventure.party_size_max > selectedAdventure.party_size
+            ? JsonUtility.ToJson(new AdventurePartySizeRequestDto {
+                character_id = characterId, party_size = selectedPartySize
+            })
+            : JsonUtility.ToJson(new AdventurePartyRequestDto { character_id = characterId });
+        string path = "/api/rulesets/" +
+            Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" +
+            Uri.EscapeDataString(selectedAdventure.id) +
+            "/party";
+        yield return SendRequest(
+            "POST",
+            path,
+            request,
+            (status, response) =>
+            {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                var result = JsonUtility.FromJson<AdventurePartyResponseDto>(response);
+                if (result == null || result.party == null)
+                {
+                    SetError("The service returned an invalid party roster.");
+                    return;
+                }
+                assembledParty = result.party;
+            });
+    }
+
+    private void DrawAdventureParty()
+    {
+        GUILayout.Label("Journey party", CreationUiStyles.Title);
+        GUILayout.Label(
+            selectedAdventure != null ? selectedAdventure.title : "Selected journey",
+            CreationUiStyles.Section);
+        if (assembledParty == null)
+        {
+            GUILayout.Label("The party roster is unavailable.", CreationUiStyles.Body);
+            return;
+        }
+        GUILayout.Label(
+            characterName + " - Primary character (player-controlled)",
+            CreationUiStyles.Section);
+        GUILayout.Label(
+            "Level " + assembledParty.primary_level,
+            CreationUiStyles.Caption);
+        foreach (var npc in assembledParty.npcs ?? new CampaignNpcDto[0])
+        {
+            if (npc == null)
+            {
+                continue;
+            }
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.Label(npc.name, CreationUiStyles.Section);
+            GUILayout.Label(npc.role, CreationUiStyles.Caption);
+            GUILayout.Label(
+                npc.player_controlled
+                    ? "Unexpected player-controlled NPC"
+                    : "System-controlled NPC",
+                CreationUiStyles.Body);
+            if (!string.IsNullOrEmpty(npc.description))
+            {
+                GUILayout.Label(npc.description, CreationUiStyles.Body);
+            }
+            GUILayout.EndVertical();
+        }
+        GUILayout.Label(
+            "Party size: " + assembledParty.party_size,
+            CreationUiStyles.Caption);
+        if (CreationUiStyles.PrimaryButton("Start local board session"))
+        {
+            StartCoroutine(StartJourneySession());
+        }
     }
 
     private static string ResolveApiBaseUrl()
@@ -266,6 +695,17 @@ public sealed class CharacterCreationClient : MonoBehaviour
             RestoreThemeColors();
             return;
         }
+        if (assetPreviewModalOpen)
+        {
+            DrawAssetProposalPreviewOverlay();
+            RestoreThemeColors();
+            return;
+        }
+        bool previousEnabled = GUI.enabled;
+        if (!string.IsNullOrEmpty(pendingDeleteId))
+        {
+            GUI.enabled = false;
+        }
         if (screen != ClientScreen.Board)
         {
             DrawCreationSurfaces();
@@ -273,7 +713,7 @@ public sealed class CharacterCreationClient : MonoBehaviour
         else
         {
             DrawBoardFrame();
-            GUILayout.BeginArea(new Rect(12, 12, 340, 150));
+            GUILayout.BeginArea(new Rect(12, 12, 340, Screen.height - 24));
         }
 
         if (screen == ClientScreen.Editing && !requestInProgress)
@@ -289,10 +729,12 @@ public sealed class CharacterCreationClient : MonoBehaviour
                 GUILayout.Label(errorMessage, ErrorStyle());
             }
 
-            if (requestInProgress)
+            if (requestInProgress || analyzingJourneyMaps)
             {
                 GUILayout.Label(
-                    savingAppearanceForPortrait
+                    analyzingJourneyMaps
+                        ? "Analyzing journey maps locally; this may take several minutes..."
+                        : savingAppearanceForPortrait
                         ? "Saving appearance details before portrait generation..."
                         : generatingPortrait
                             ? "Generating portrait with ComfyUI..."
@@ -312,6 +754,18 @@ public sealed class CharacterCreationClient : MonoBehaviour
                     case ClientScreen.Templates:
                         DrawTemplateSelection();
                         break;
+                    case ClientScreen.Journeys:
+                        DrawJourneys();
+                        break;
+                    case ClientScreen.MapReview:
+                        DrawMapReview();
+                        break;
+                    case ClientScreen.JourneyText:
+                        DrawJourneyText();
+                        break;
+                    case ClientScreen.Party:
+                        DrawAdventureParty();
+                        break;
                     case ClientScreen.Drafts:
                         DrawDraftList();
                         break;
@@ -326,6 +780,15 @@ public sealed class CharacterCreationClient : MonoBehaviour
             GUILayout.EndScrollView();
         }
         GUILayout.EndArea();
+        GUI.enabled = previousEnabled;
+        if (screen == ClientScreen.Journeys && showAdventureIngestion)
+        {
+            DrawAdventureIngestionModal();
+        }
+        if (!string.IsNullOrEmpty(pendingDeleteId))
+        {
+            DrawDeletionModal();
+        }
         RestoreThemeColors();
     }
 
@@ -505,7 +968,6 @@ public sealed class CharacterCreationClient : MonoBehaviour
         GUILayout.EndVertical();
         GUILayout.EndHorizontal();
     }
-
     private void DrawPreviewTexture(float width, float height)
     {
         Rect previewRect = GUILayoutUtility.GetRect(width, height);
@@ -773,17 +1235,13 @@ public sealed class CharacterCreationClient : MonoBehaviour
             if (CreationUiStyles.PrimaryButton(ruleset.name + " (" + ruleset.id + ")"))
             {
                 selectedRuleset = ruleset;
+                selectedAdventure = null;
+                assembledParty = null;
                 activeTheme = ruleset.theme;
                 errorMessage = "";
                 StartCoroutine(LoadFlow(ruleset.id));
             }
             GUILayout.Space(UiLayout.CurrentDensity.Spacing);
-        }
-        GUILayout.Space(16);
-        if (CreationUiStyles.SecondaryButton(
-            CreationIcons.ActionContent(CreationIcons.Save, "Resume a saved draft")))
-        {
-            StartCoroutine(LoadDraftList());
         }
     }
 
@@ -812,12 +1270,52 @@ public sealed class CharacterCreationClient : MonoBehaviour
     private void DrawTemplateSelection()
     {
         GUILayout.Label("Create a " + selectedRuleset.name + " character", CreationUiStyles.Title);
+        if (selectedAdventure != null)
+        {
+            GUILayout.Label(
+                "Journey: " + selectedAdventure.title,
+                CreationUiStyles.Section);
+            if (selectedAdventure.recommended_level_min > 0)
+            {
+                GUILayout.Label("Recommended levels: " + selectedAdventure.recommended_level_min +
+                    "-" + selectedAdventure.recommended_level_max + " (advisory)",
+                    CreationUiStyles.Caption);
+            }
+            if (selectedAdventure.party_size_max > selectedAdventure.party_size)
+            {
+                GUILayout.Label("Party size: " + selectedPartySize + " (recommended " +
+                    selectedAdventure.party_size + "-" + selectedAdventure.party_size_max + ")",
+                    CreationUiStyles.Caption);
+                GUILayout.BeginHorizontal();
+                if (CreationUiStyles.SecondaryButton("Fewer party members"))
+                {
+                    selectedPartySize = Math.Max(selectedAdventure.party_size, selectedPartySize - 1);
+                }
+                if (CreationUiStyles.SecondaryButton("More party members"))
+                {
+                    selectedPartySize = Math.Min(selectedAdventure.party_size_max, selectedPartySize + 1);
+                }
+                GUILayout.EndHorizontal();
+            }
+        }
+        if (CreationUiStyles.PrimaryButton(
+            selectedAdventure == null ? "Choose the journey" : "Change the journey"))
+        {
+            StartCoroutine(LoadAdventures());
+        }
         characterName = GUILayout.TextField(characterName, CreationUiStyles.Input);
         GUILayout.Space(8);
         GUILayout.Label("Choose a starting point", CreationUiStyles.Section);
-        if (CreationUiStyles.PrimaryButton("Start from scratch"))
+        if (CreationUiStyles.PrimaryButton("Create new character"))
         {
             StartCoroutine(CreateDraft(""));
+        }
+
+        GUILayout.Space(8);
+        if (CreationUiStyles.SecondaryButton(
+            CreationIcons.ActionContent(CreationIcons.Save, "Resume a saved draft")))
+        {
+            StartCoroutine(LoadDraftList());
         }
 
         foreach (var template in flow.templates ?? new CharacterTemplateOptionDto[0])
@@ -828,11 +1326,2147 @@ public sealed class CharacterCreationClient : MonoBehaviour
                 StartCoroutine(CreateDraft(template.id));
             }
         }
-        GUILayout.Space(12);
+        GUILayout.Space(8);
         if (CreationUiStyles.TertiaryButton("Back to rulesets"))
         {
             screen = ClientScreen.Rulesets;
         }
+    }
+
+    private IEnumerator LoadAdventures()
+    {
+        if (selectedRuleset == null)
+        {
+            SetError("Choose a game before browsing journeys.");
+            yield break;
+        }
+        string selectedRulesetId = selectedRuleset.id;
+        errorMessage = "";
+        screen = ClientScreen.Journeys;
+
+        yield return SendRequest(
+            "GET",
+            "/api/rulesets/" + Uri.EscapeDataString(selectedRulesetId) + "/adventures",
+            null,
+            (status, response) =>
+            {
+                if (!IsSuccess(status))
+                {
+                    adventures = new AdventureOptionDto[0];
+                    SetError(response);
+                    return;
+                }
+
+                var result = JsonUtility.FromJson<AdventureListDto>(response);
+                if (result == null || result.adventures == null)
+                {
+                    adventures = new AdventureOptionDto[0];
+                    SetError("The service returned an invalid adventure list.");
+                    return;
+                }
+
+                var matchingAdventures = new List<AdventureOptionDto>();
+                foreach (var adventure in result.adventures)
+                {
+                    if (adventure != null &&
+                        adventure.ruleset_id == selectedRulesetId)
+                    {
+                        matchingAdventures.Add(adventure);
+                    }
+                }
+                adventures = matchingAdventures.ToArray();
+            });
+    }
+
+    private void DrawJourneys()
+    {
+        GUILayout.Label("Choose the journey", CreationUiStyles.Title);
+        GUILayout.Label(
+            "Journeys for " + selectedRuleset.name,
+            CreationUiStyles.Section);
+        if (CreationUiStyles.SecondaryButton("Add journey from text or PDF"))
+        {
+            adventureText = "";
+            showAdventureIngestion = true;
+        }
+        if (adventures.Length == 0)
+        {
+            GUILayout.Label(
+                "No journeys are available for this game yet.",
+                CreationUiStyles.Body);
+        }
+
+        foreach (var adventure in adventures)
+        {
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(
+                string.IsNullOrEmpty(adventure.title)
+                    ? "Untitled adventure"
+                    : adventure.title,
+                CreationUiStyles.Section,
+                GUILayout.ExpandWidth(true));
+            if (DeleteItemButton("Delete journey"))
+            {
+                pendingDeleteId = adventure.id;
+                pendingDeleteName = string.IsNullOrEmpty(adventure.title) ? "this journey" : adventure.title;
+                pendingDeleteIsJourney = true;
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.Label(
+                adventure.recommended_level_min > 0
+                    ? "Recommended levels: " + adventure.recommended_level_min + "-" +
+                        adventure.recommended_level_max + " (advisory)"
+                    : adventure.required_level > 0
+                    ? "Required level: " + adventure.required_level
+                    : "Required level: Not specified",
+                CreationUiStyles.Caption);
+            GUILayout.Label(
+                adventure.party_size_max > adventure.party_size
+                    ? "Party size: " + adventure.party_size + "-" + adventure.party_size_max
+                    : adventure.party_size > 0
+                    ? "Party size: " + adventure.party_size
+                    : "Party size: Not specified",
+                CreationUiStyles.Caption);
+            GUILayout.Label(
+                string.IsNullOrEmpty(adventure.presentation)
+                    ? "No presentation available."
+                    : adventure.presentation,
+                CreationUiStyles.Body);
+            if (CreationUiStyles.SecondaryButton("Read journey text"))
+            {
+                StartCoroutine(LoadJourneyText(adventure, ClientScreen.Journeys));
+            }
+            if (adventure.map_analysis != null)
+            {
+                foreach (string warning in adventure.map_analysis.warnings ?? new string[0])
+                {
+                    GUILayout.Label(warning, CreationUiStyles.Caption);
+                }
+            }
+            foreach (AdventureLocationDto location in adventure.locations ?? new AdventureLocationDto[0])
+            {
+                if (location.status != "accepted")
+                {
+                    string reason = location.status == "rejected" ? "Map was rejected" :
+                        !string.IsNullOrEmpty(location.issue) ? location.issue : "Map awaits review";
+                    GUILayout.Label(location.name + ": " + reason +
+                        ". Use the shared narrative fallback or review the map.", CreationUiStyles.Caption);
+                }
+            }
+            if (CreationUiStyles.SecondaryButton("Review journey maps"))
+            {
+                StartCoroutine(LoadAdventureReview(adventure.id));
+            }
+            if (CreationUiStyles.PrimaryButton("Choose this journey"))
+            {
+                selectedAdventure = adventure;
+                selectedPartySize = adventure.party_size;
+                assembledParty = null;
+                screen = ClientScreen.Templates;
+            }
+            GUILayout.EndVertical();
+            GUILayout.Space(UiLayout.CurrentDensity.Spacing);
+        }
+
+        if (CreationUiStyles.TertiaryButton("Back to creation options"))
+        {
+            screen = ClientScreen.Templates;
+        }
+    }
+
+        private IEnumerator LoadJourneyText(AdventureOptionDto adventure, ClientScreen returnScreen)
+        {
+            string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+                "/adventures/" + Uri.EscapeDataString(adventure.id) + "/text";
+            yield return SendRequest("GET", path, null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(string.IsNullOrEmpty(response) ? "Unable to load journey text." : response);
+                    return;
+                }
+                AdventureTextDto result = JsonUtility.FromJson<AdventureTextDto>(response);
+                if (result == null || result.text == null)
+                {
+                    SetError("The service returned invalid journey text.");
+                    return;
+                }
+                journeyText = result.text;
+                journeyTextComplete = result.complete;
+                journeyTextTitle = adventure.title;
+                journeyTextOffset = 0;
+                journeyTextPreviousOffsets.Clear();
+                journeyTextReturnScreen = returnScreen;
+                scrollPosition = Vector2.zero;
+                screen = ClientScreen.JourneyText;
+            });
+        }
+
+        private void DrawJourneyText()
+        {
+            GUILayout.Label(journeyTextTitle ?? "Journey text", CreationUiStyles.Title);
+            if (!journeyTextComplete)
+            {
+                GUILayout.Label(
+                    "Only the previously saved description is available. Re-import the original text or PDF for the complete journey.",
+                    CreationUiStyles.Status);
+            }
+            const int pageSize = 3000;
+            int length = Mathf.Min(pageSize, journeyText.Length - journeyTextOffset);
+            if (journeyTextOffset + length < journeyText.Length && length > 0 &&
+                char.IsHighSurrogate(journeyText[journeyTextOffset + length - 1]))
+            {
+                length--;
+            }
+            GUILayout.Label(length == 0 ? "No text available." : journeyText.Substring(journeyTextOffset, length), CreationUiStyles.Body);
+            GUILayout.Label("Characters " + (journeyText.Length == 0 ? 0 : journeyTextOffset + 1) +
+                "-" + (journeyTextOffset + length) + " of " + journeyText.Length, CreationUiStyles.Caption);
+            GUILayout.BeginHorizontal();
+            bool wasEnabled = GUI.enabled;
+            GUI.enabled = wasEnabled && journeyTextOffset > 0;
+            if (CreationUiStyles.TertiaryButton("Previous"))
+            {
+                int previousIndex = journeyTextPreviousOffsets.Count - 1;
+                journeyTextOffset = journeyTextPreviousOffsets[previousIndex];
+                journeyTextPreviousOffsets.RemoveAt(previousIndex);
+                scrollPosition = Vector2.zero;
+            }
+            GUI.enabled = wasEnabled && journeyTextOffset + length < journeyText.Length;
+            if (CreationUiStyles.TertiaryButton("Next"))
+            {
+                journeyTextPreviousOffsets.Add(journeyTextOffset);
+                journeyTextOffset += length;
+                scrollPosition = Vector2.zero;
+            }
+            GUI.enabled = wasEnabled;
+            GUILayout.EndHorizontal();
+            if (CreationUiStyles.TertiaryButton("Back"))
+            {
+                screen = journeyTextReturnScreen;
+                scrollPosition = Vector2.zero;
+            }
+        }
+
+    private static bool DeleteItemButton(string tooltip)
+    {
+        Color previousContentColor = GUI.contentColor;
+        GUI.contentColor = new Color(1f, 0.25f, 0.25f);
+        bool clicked = CreationUiStyles.TertiaryButton(
+            new GUIContent("X", tooltip), GUILayout.Width(44f));
+        GUI.contentColor = previousContentColor;
+        return clicked;
+    }
+
+    private void DrawDeletionModal()
+    {
+        float width = Mathf.Min(460f, Screen.width - 32f);
+        float height = Mathf.Min(200f, Screen.height - 32f);
+        Color previousColor = GUI.color;
+        GUI.color = new Color(0f, 0f, 0f, 0.65f);
+        GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
+        GUI.color = previousColor;
+        GUI.Window(
+            DeletionWindowId,
+            new Rect((Screen.width - width) / 2f, (Screen.height - height) / 2f, width, height),
+            DrawDeletionWindow,
+            pendingDeleteIsJourney ? "Delete journey?" : "Delete draft?");
+    }
+
+    private void DrawDeletionWindow(int windowId)
+    {
+        GUILayout.Label(
+            "Delete " + pendingDeleteName + (pendingDeleteIsJourney ? ", its source PDF and maps?" : "?"),
+            CreationUiStyles.Body);
+        GUILayout.Label("This cannot be undone.", CreationUiStyles.Caption);
+        GUILayout.FlexibleSpace();
+        GUILayout.BeginHorizontal();
+        if (CreationUiStyles.TertiaryButton("Cancel"))
+        {
+            pendingDeleteId = "";
+        }
+        if (CreationUiStyles.TertiaryButton("Delete"))
+        {
+            string id = pendingDeleteId;
+            pendingDeleteId = "";
+            StartCoroutine(pendingDeleteIsJourney ? DeleteAdventure(id) : DeleteDraft(id));
+        }
+        GUILayout.EndHorizontal();
+    }
+
+    private IEnumerator DeleteAdventure(string id)
+    {
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(id);
+        yield return SendRequest("DELETE", path, null, (status, response) =>
+        {
+            if (!IsSuccess(status))
+            {
+                SetError(response);
+                return;
+            }
+            var remaining = new List<AdventureOptionDto>();
+            foreach (var adventure in adventures)
+            {
+                if (adventure != null && adventure.id != id)
+                {
+                    remaining.Add(adventure);
+                }
+            }
+            adventures = remaining.ToArray();
+            if (selectedAdventure != null && selectedAdventure.id == id)
+            {
+                selectedAdventure = null;
+                selectedPartySize = 0;
+                assembledParty = null;
+            }
+        });
+    }
+
+    private IEnumerator LoadAdventureReview(string adventureId)
+    {
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(adventureId) + "/review";
+        yield return SendRequest("GET", path, null, (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(response);
+                return;
+            }
+            AdventureReviewResponseDto result = JsonUtility.FromJson<AdventureReviewResponseDto>(response);
+            if (result == null || result.adventure == null || result.fallback == null)
+            {
+                SetError("The service returned invalid review data.");
+                return;
+            }
+            selectedBlueprintLocationId = "";
+            sceneAssetReadiness = null;
+            showBlueprintDetails = false;
+            evidenceQuotes.Clear();
+            pollingSceneAssetJob = false;
+            pollingSceneDraftJob = false;
+            UpdateReviewAdventure(result.adventure);
+            reviewFallback = result.fallback;
+            reviewLocationIndex = 0;
+            reviewDestinationIndex = 0;
+            screen = ClientScreen.MapReview;
+            SelectMapForReview();
+        });
+    }
+
+    private void SelectMapForReview()
+    {
+        if (reviewLocationIndex == reviewAdventure.locations.Length)
+        {
+            reviewMapImageId = "";
+            if (reviewMapImage != null)
+            {
+                Destroy(reviewMapImage);
+                reviewMapImage = null;
+            }
+            return;
+        }
+        AdventureLocationDto location = reviewAdventure.locations[reviewLocationIndex];
+        MapGridDto grid = location.grid;
+        MapGridHintDto hint = location.grid_hint;
+        int[] bounds = grid != null ? grid.bounds : hint != null ? hint.bounds : null;
+        reviewGridFields[0] = (grid != null ? grid.width : hint != null ? hint.width : 1).ToString();
+        reviewGridFields[1] = (grid != null ? grid.height : hint != null ? hint.height : 1).ToString();
+        for (int i = 0; i < 4; i++)
+        {
+            int fallback = i == 2 ? location.source.width : i == 3 ? location.source.height : 0;
+            reviewGridFields[i + 2] = (bounds != null && bounds.Length == 4 ? bounds[i] : fallback).ToString();
+        }
+        reviewMapImageId = "";
+        if (reviewMapImage != null)
+        {
+            Destroy(reviewMapImage);
+            reviewMapImage = null;
+        }
+        StartCoroutine(LoadReviewMapImage(location.id));
+    }
+
+    private IEnumerator LoadReviewMapImage(string locationId)
+    {
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(reviewAdventure.id) +
+            "/locations/" + Uri.EscapeDataString(locationId) + "/image";
+        using (UnityWebRequest request = UnityWebRequest.Get(apiBaseUrl + path))
+        {
+            yield return request.SendWebRequest();
+            if (request.result != UnityWebRequest.Result.Success)
+            {
+                SetError("Unable to load map image: " + request.error);
+                yield break;
+            }
+            if (string.IsNullOrEmpty(request.GetResponseHeader("Content-Type")) ||
+                !request.GetResponseHeader("Content-Type").StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            {
+                SetError("The service returned a non-image map response.");
+                yield break;
+            }
+            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            if (!ImageConversion.LoadImage(texture, request.downloadHandler.data, false))
+            {
+                Destroy(texture);
+                SetError("The map image could not be decoded.");
+                yield break;
+            }
+            if (screen != ClientScreen.MapReview || reviewLocationIndex >= reviewAdventure.locations.Length ||
+                reviewAdventure.locations[reviewLocationIndex].id != locationId)
+            {
+                Destroy(texture);
+                yield break;
+            }
+            reviewMapImage = texture;
+            reviewMapImageId = locationId;
+        }
+    }
+
+    private void DrawMapReview()
+    {
+        if (reviewAdventure == null || reviewAdventure.locations == null || reviewFallback == null)
+        {
+            GUILayout.Label("No map candidates are available.", CreationUiStyles.Body);
+            return;
+        }
+        GUILayout.Label("Review journey maps", CreationUiStyles.Title);
+        if (CreationUiStyles.SecondaryButton("Read journey text"))
+        {
+            StartCoroutine(LoadJourneyText(reviewAdventure, ClientScreen.MapReview));
+        }
+        DrawAnalysisPipeline();
+        if (!reviewAdventure.has_text_source && reviewAdventure.map_analysis != null)
+        {
+            foreach (string warning in reviewAdventure.map_analysis.warnings ?? new string[0])
+            {
+                GUILayout.Label(warning, CreationUiStyles.Caption);
+            }
+            GUILayout.Label(
+                reviewAdventure.map_analysis.has_pdf_source
+                    ? "The original PDF is saved locally for map analysis."
+                    : "Select the original journey PDF to retry map analysis.",
+                CreationUiStyles.Caption);
+            if (CreationUiStyles.SecondaryButton("Retry map analysis"))
+            {
+                if (reviewAdventure.map_analysis.has_pdf_source)
+                {
+                    StartCoroutine(RetryJourneyMapAnalysis("{}"));
+                }
+                else
+                {
+                    errorMessage = "";
+#if UNITY_WEBGL && !UNITY_EDITOR
+                    OpenAdventurePdfPicker(gameObject.name, "OnJourneyRetryPdfSelected");
+#else
+                    SetError("PDF upload is available in the WebGL build.");
+#endif
+                }
+            }
+        }
+        foreach (AdventureLocationDto item in reviewAdventure.locations)
+        {
+            GUILayout.Label(item.name + " - " + item.status, CreationUiStyles.Caption);
+        }
+        GUILayout.BeginHorizontal();
+        if (CreationUiStyles.SecondaryButton("Previous map"))
+        {
+            reviewLocationIndex = (reviewLocationIndex + reviewAdventure.locations.Length) %
+                (reviewAdventure.locations.Length + 1);
+            SelectMapForReview();
+        }
+        if (CreationUiStyles.SecondaryButton("Next map"))
+        {
+            reviewLocationIndex = (reviewLocationIndex + 1) % (reviewAdventure.locations.Length + 1);
+            SelectMapForReview();
+        }
+        GUILayout.EndHorizontal();
+        if (reviewLocationIndex == reviewAdventure.locations.Length)
+        {
+            DrawNarrativeReview();
+            DrawReviewSaveControls();
+            return;
+        }
+        AdventureLocationDto location = reviewAdventure.locations[reviewLocationIndex];
+        GUILayout.Label(location.name + " - page " + location.source.page, CreationUiStyles.Section);
+        if (!string.IsNullOrEmpty(location.issue))
+        {
+            GUILayout.Label(location.issue, CreationUiStyles.Caption);
+        }
+        DrawMapPreview(location);
+        GUILayout.Label("Grid columns, rows, left, top, right, bottom (source pixels)", CreationUiStyles.Body);
+        GUILayout.BeginHorizontal();
+        for (int i = 0; i < reviewGridFields.Length; i++)
+        {
+            reviewGridFields[i] = GUILayout.TextField(reviewGridFields[i] ?? "", GUILayout.Width(60f));
+        }
+        GUILayout.EndHorizontal();
+        if (CreationUiStyles.SecondaryButton("Apply grid dimensions and bounds"))
+        {
+            ReplaceReviewGrid(location);
+        }
+        GUILayout.Label("Paint tile type, then click the source preview", CreationUiStyles.Body);
+        GUILayout.BeginHorizontal();
+        foreach (string kind in new[] { "floor", "wall", "door", "water", "obstacle", "void" })
+        {
+            if (GUILayout.Button(kind == reviewPaintKind ? "[" + kind + "]" : kind))
+            {
+                reviewPaintKind = kind;
+            }
+        }
+        GUILayout.EndHorizontal();
+        GUILayout.Label("Entry tile: " + (location.entry_anchor == null
+            ? "not set"
+            : location.entry_anchor.x + ", " + location.entry_anchor.y), CreationUiStyles.Caption);
+        GUILayout.Label("Select the entry tool and click a walkable tile.", CreationUiStyles.Caption);
+        if (CreationUiStyles.SecondaryButton(reviewPaintKind == "entry" ? "[Entry tool]" : "Entry tool"))
+        {
+            reviewPaintKind = "entry";
+        }
+        GUILayout.BeginHorizontal();
+        if (CreationUiStyles.SecondaryButton("Accept map"))
+        {
+            if (location.grid == null || location.grid.cells == null || location.grid.cells.Length == 0)
+            {
+                SetError("Define a complete grid before accepting this map.");
+            }
+            else
+            {
+                location.status = "accepted";
+            }
+        }
+        if (CreationUiStyles.SecondaryButton("Reject map"))
+        {
+            location.status = "rejected";
+        }
+        if (CreationUiStyles.SecondaryButton("Use as starting location"))
+        {
+            reviewAdventure.starting_location = location.id;
+        }
+        GUILayout.EndHorizontal();
+        GUILayout.Label("Starting location: " +
+            (reviewAdventure.starting_location == location.id ? location.name : reviewAdventure.starting_location),
+            CreationUiStyles.Caption);
+        DrawMapLinks(location);
+        DrawReviewSaveControls();
+    }
+
+    private void DrawAnalysisPipeline()
+    {
+        GUILayout.Label("Journey analysis and scene", CreationUiStyles.Section);
+        AdventureAnalysisStagesDto stages = reviewAdventure.analysis_stages;
+        if (stages == null)
+        {
+            if (reviewAdventure.has_text_source)
+            {
+                if (CreationUiStyles.SecondaryButton("Generate 2D blueprint from text"))
+                {
+                    reviewAdventure.analysis_stages = new AdventureAnalysisStagesDto();
+                    StartCoroutine(RetryJourneyAnalysisStage("text-blueprint", "blueprint"));
+                }
+            }
+            else
+            {
+                GUILayout.Label("No staged PDF analysis is available for this journey.", CreationUiStyles.Caption);
+            }
+            return;
+        }
+
+        if (!reviewAdventure.has_text_source && reviewAdventure.map_analysis != null)
+        {
+            DrawAnalysisStage(
+                "Text extraction", "extraction", "extraction", stages.extraction, "Retry text extraction");
+            DrawImageAnalysisStage(stages.image_analysis, stages.blueprint);
+        }
+        DrawTextAnalysisStage(stages.text_analysis);
+        DrawNarrativeAnalysisStages(stages);
+        DrawBlueprintAnalysisStage(stages.blueprint, stages.extraction);
+
+        SceneBlueprintDto blueprint = stages.blueprint != null ? stages.blueprint.result : null;
+        if (blueprint == null)
+        {
+            return;
+        }
+        if (CreationUiStyles.SecondaryButton(showBlueprintDetails ? "Hide blueprint" : "Inspect blueprint"))
+        {
+            showBlueprintDetails = !showBlueprintDetails;
+        }
+        if (showBlueprintDetails)
+        {
+            DrawBlueprintDetails(blueprint);
+        }
+
+        GUILayout.Label("Choose a blueprint location for scene readiness and generation.", CreationUiStyles.Body);
+        foreach (BlueprintLocationDto location in blueprint.locations ?? new BlueprintLocationDto[0])
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(location.name + " (" + (location.components ?? new BlueprintComponentDto[0]).Length +
+                " components)", CreationUiStyles.Caption);
+            if (CreationUiStyles.SecondaryButton(
+                selectedBlueprintLocationId == location.id ? "Selected" : "Select"))
+            {
+                selectedBlueprintLocationId = location.id;
+                sceneAssetReadiness = null;
+                StartCoroutine(LoadSceneAssetReadiness(location.id));
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        if (!string.IsNullOrEmpty(selectedBlueprintLocationId))
+        {
+            if (!pollingSceneAssetJob && reviewAdventure.asset_generation != null &&
+                reviewAdventure.asset_generation.status == "running" &&
+                !string.IsNullOrEmpty(reviewAdventure.asset_generation.job_id))
+            {
+                pollingSceneAssetJob = true;
+                StartCoroutine(PollSceneAssetGeneration(
+                    reviewAdventure.asset_generation.location_id,
+                    reviewAdventure.asset_generation.job_id));
+            }
+            if (!pollingSceneDraftJob && reviewAdventure.scene_generation != null &&
+                reviewAdventure.scene_generation.status == "running" &&
+                !string.IsNullOrEmpty(reviewAdventure.scene_generation.job_id))
+            {
+                pollingSceneDraftJob = true;
+                StartCoroutine(PollSceneDraftGeneration(reviewAdventure.scene_generation.job_id));
+            }
+            DrawSceneAssetWorkflow();
+            DrawSceneDraftWorkflow();
+        }
+        DrawLocationSceneStatus();
+    }
+
+    private void DrawNarrativeAnalysisStages(AdventureAnalysisStagesDto stages)
+    {
+        if (!pollingRegenerationJob && CreationUiStyles.SecondaryButton("Regenerate all drafts"))
+        {
+            StartCoroutine(StartRegeneration("stage", "", true));
+        }
+        DrawNarrativeStage("Metadata and objectives", "narrative_metadata", stages.narrative_metadata);
+        DrawNarrativeStage("Locations and aliases", "narrative_locations", stages.narrative_locations);
+        DrawNarrativeStage("NPCs and encounters", "narrative_entities", stages.narrative_entities);
+        DrawNarrativeStage(
+            "Location environmental evidence",
+            "narrative_location_evidence",
+            stages.narrative_location_evidence);
+        DrawNarrativeStage("Cross-reference relationships", "narrative_relationships", stages.narrative_relationships);
+    }
+
+    private void DrawNarrativeStage(string label, string stageName, NarrativeStageDto stage)
+    {
+        string status = stage == null || string.IsNullOrEmpty(stage.status) ? "unavailable" : stage.status;
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(label + ": " + status, CreationUiStyles.Caption);
+        bool canRetry = stage != null && (status == "failed" || status == "pending");
+        if (canRetry && CreationUiStyles.SecondaryButton(
+            status == "failed" ? "Retry " + label : "Run " + label))
+        {
+            StartCoroutine(RetryJourneyAnalysisStage(
+                "narrative/" + stageName + "/retry", stageName));
+        }
+        if (stage != null && status != "unavailable" && !pollingRegenerationJob &&
+            CreationUiStyles.SecondaryButton("Regenerate"))
+        {
+            StartCoroutine(StartRegeneration("stage", stageName, false));
+        }
+        GUILayout.EndHorizontal();
+        if (stage != null && stage.depends_on != null && stage.depends_on.Length > 0)
+        {
+            GUILayout.Label(
+                "Prerequisites: " + string.Join(", ", stage.depends_on),
+                CreationUiStyles.Caption);
+        }
+        if (stage != null && !string.IsNullOrEmpty(stage.error))
+        {
+            GUILayout.Label("Blocked or failed: " + stage.error, CreationUiStyles.Caption);
+        }
+        foreach (string warning in stage != null ? stage.warnings ?? new string[0] : new string[0])
+        {
+            GUILayout.Label("Warning: " + warning, CreationUiStyles.Caption);
+        }
+    }
+
+    private void DrawLocationSceneStatus()
+    {
+        if (reviewAdventure.location_scene_status == null ||
+            reviewAdventure.location_scene_status.Length == 0)
+        {
+            return;
+        }
+        GUILayout.Label("Per-location scene status", CreationUiStyles.Section);
+        foreach (LocationSceneStatusDto location in reviewAdventure.location_scene_status)
+        {
+            string status = string.IsNullOrEmpty(location.status) ? "not started" : location.status;
+            GUILayout.Label(
+                location.location_name + ": " + status +
+                (string.IsNullOrEmpty(location.error) ? "" : " - " + location.error),
+                CreationUiStyles.Caption);
+            foreach (string warning in location.warnings ?? new string[0])
+            {
+                GUILayout.Label("Warning: " + warning, CreationUiStyles.Caption);
+            }
+        }
+    }
+
+    private void DrawAnalysisStage(
+        string label, string route, string stageName, AnalysisStageDto stage, string actionLabel)
+    {
+        string status = stage == null || string.IsNullOrEmpty(stage.status) ? "not started" : stage.status;
+        DrawAnalysisStageControls(label, route, stageName, status,
+            stage != null ? stage.error : "", actionLabel, allowComplete: false);
+    }
+
+    private void DrawImageAnalysisStage(
+        ImageAnalysisStageDto stage, BlueprintStageDto blueprint)
+    {
+        string status = stage == null || string.IsNullOrEmpty(stage.status) ? "not started" : stage.status;
+        bool hasTextBlueprint = blueprint != null && blueprint.result != null;
+        string actionLabel = status == "complete" && hasTextBlueprint
+            ? "Update blueprint with images/maps"
+            : status == "failed" ? "Retry image/map analysis" : "Analyze images/maps";
+        DrawAnalysisStageControls(
+            "Image/map analysis", "image-analysis", "image_analysis", status,
+            stage != null ? stage.error : "", actionLabel, allowComplete: hasTextBlueprint);
+        foreach (ImageAnalysisPageDto page in stage != null
+            ? stage.result ?? new ImageAnalysisPageDto[0] : new ImageAnalysisPageDto[0])
+        {
+            if (!string.IsNullOrEmpty(page.model))
+            {
+                GUILayout.Label("Page " + page.page + " image model: " +
+                    FormatModelProvenance(page.provider, page.model),
+                    CreationUiStyles.Caption);
+            }
+        }
+    }
+
+    private void DrawTextAnalysisStage(TextAnalysisStageDto stage)
+    {
+        string status = stage == null || string.IsNullOrEmpty(stage.status) ? "not started" : stage.status;
+        GUILayout.Label("Qwen3 text analysis: " + status, CreationUiStyles.Caption);
+        if (stage != null && !string.IsNullOrEmpty(stage.error))
+        {
+            GUILayout.Label(stage.error, CreationUiStyles.Caption);
+        }
+        foreach (TextAnalysisChunkDto chunk in stage != null && stage.result != null
+            ? stage.result.chunks ?? new TextAnalysisChunkDto[0] : new TextAnalysisChunkDto[0])
+        {
+            if (!string.IsNullOrEmpty(chunk.model))
+            {
+                GUILayout.Label("Document section at offset " + chunk.start + " text model: " +
+                    FormatModelProvenance(chunk.provider, chunk.model),
+                    CreationUiStyles.Caption);
+            }
+        }
+        DrawTextEvidenceReview(stage);
+    }
+
+    private void DrawTextEvidenceReview(TextAnalysisStageDto stage)
+    {
+        if (stage == null || stage.result == null)
+        {
+            return;
+        }
+        int remaining = 0;
+        foreach (TextAnalysisChunkDto chunk in stage.result.chunks ?? new TextAnalysisChunkDto[0])
+        {
+            foreach (RejectedTextObservationDto item in chunk.rejected_observations ?? new RejectedTextObservationDto[0])
+            {
+                if (item.status != "pending")
+                {
+                    continue;
+                }
+                remaining++;
+                GUILayout.Label("Unsupported observation: " + item.observation_display, CreationUiStyles.Body);
+                GUILayout.Label("Reason: " + item.reason, CreationUiStyles.Caption);
+                string pages = "";
+                foreach (TextEvidencePageRangeDto range in chunk.page_ranges ?? new TextEvidencePageRangeDto[0])
+                {
+                    pages += (pages.Length > 0 ? ", " : "") + (range.page > 0 ? "page " + range.page : "journey text");
+                }
+                GUILayout.Label("Source (" + pages + ", offsets " + chunk.start + "-" + chunk.end + "):",
+                    CreationUiStyles.Caption);
+                GUILayout.Label(chunk.passage ?? "", CreationUiStyles.Body);
+                string quote;
+                if (!evidenceQuotes.TryGetValue(item.id, out quote))
+                {
+                    quote = "";
+                }
+                GUILayout.Label("Exact replacement quote:", CreationUiStyles.Caption);
+                evidenceQuotes[item.id] = GUILayout.TextArea(quote, GUILayout.MinHeight(45));
+                bool enabled = GUI.enabled;
+                GUI.enabled = enabled && !reviewingTextEvidence;
+                GUILayout.BeginHorizontal();
+                if (CreationUiStyles.SecondaryButton("Validate corrected quote"))
+                {
+                    StartCoroutine(ReviewTextEvidence(item.id, stage.result.analysis_revision,
+                        "correct", evidenceQuotes[item.id]));
+                }
+                if (CreationUiStyles.SecondaryButton("Discard unsupported observation"))
+                {
+                    StartCoroutine(ReviewTextEvidence(item.id, stage.result.analysis_revision, "discard", null));
+                }
+                GUILayout.EndHorizontal();
+                GUI.enabled = enabled;
+            }
+        }
+        if (remaining > 0)
+        {
+            GUILayout.Label(remaining + " unsupported observation(s) still require review.",
+                CreationUiStyles.Caption);
+        }
+        else if (stage.status == "failed" && !string.IsNullOrEmpty(stage.error) &&
+            stage.error.Contains("unsupported source evidence") &&
+            string.IsNullOrEmpty(stage.result.analysis_revision))
+        {
+            GUILayout.Label("Older analysis did not save review details. Retry text analysis to recover them.",
+                CreationUiStyles.Caption);
+            if (!reviewingTextEvidence && CreationUiStyles.SecondaryButton("Retry text analysis for evidence review"))
+            {
+                StartCoroutine(RetryJourneyAnalysisStage("text-analysis", "blueprint"));
+            }
+        }
+    }
+
+    private IEnumerator ReviewTextEvidence(string id, string revision, string action, string quote)
+    {
+        if (reviewAdventure == null || selectedRuleset == null || reviewingTextEvidence)
+        {
+            yield break;
+        }
+        reviewingTextEvidence = true;
+        string body = action == "correct"
+            ? JsonUtility.ToJson(new EvidenceCorrectionRequestDto {
+                id = id, source_revision = reviewAdventure.source_revision,
+                analysis_revision = revision, action = action, quote = quote })
+            : JsonUtility.ToJson(new EvidenceDiscardRequestDto {
+                id = id, source_revision = reviewAdventure.source_revision,
+                analysis_revision = revision, action = action });
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/evidence-review", body, (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(response);
+                return;
+            }
+            AdventureRecordResponseDto result = JsonUtility.FromJson<AdventureRecordResponseDto>(response);
+            if (result == null || result.adventure == null)
+            {
+                SetError("The service returned invalid evidence review results.");
+                return;
+            }
+            evidenceQuotes.Remove(id);
+            UpdateReviewAdventure(result.adventure);
+            sceneAssetReadiness = null;
+        });
+        reviewingTextEvidence = false;
+    }
+
+    private void DrawBlueprintAnalysisStage(
+        BlueprintStageDto stage, AnalysisStageDto extractionStage)
+    {
+        string status = stage == null || string.IsNullOrEmpty(stage.status) ? "pending" : stage.status;
+        bool textReady = extractionStage != null &&
+            (extractionStage.status == "complete" || extractionStage.status == "failed");
+        textReady = textReady || (reviewAdventure.has_text_source &&
+            (extractionStage == null || string.IsNullOrEmpty(extractionStage.status)));
+        string actionLabel = status == "failed"
+            ? "Retry text blueprint generation"
+            : "Generate 2D blueprint from text";
+        DrawAnalysisStageControls(
+            "2D blueprint", "text-blueprint", "blueprint", status,
+            stage != null ? stage.error : "", actionLabel,
+            allowComplete: true, requireTextAnalysis: true, textReady: textReady);
+        BlueprintModelProvenanceDto provenance = stage != null && stage.result != null &&
+            stage.result.layout != null ? stage.result.layout.provenance : null;
+        if (provenance != null && !string.IsNullOrEmpty(provenance.model))
+        {
+            GUILayout.Label("2D layout model: " +
+                FormatModelProvenance(provenance.provider, provenance.model), CreationUiStyles.Caption);
+        }
+    }
+
+    private static string FormatModelProvenance(string provider, string model)
+    {
+        if (string.IsNullOrEmpty(provider))
+        {
+            return model;
+        }
+        return string.IsNullOrEmpty(model) ? provider : provider + " / " + model;
+    }
+
+    private void DrawAnalysisStageControls(
+        string label, string route, string stageName, string status, string stageError,
+        string actionLabel, bool allowComplete, bool requireTextAnalysis = false, bool textReady = true)
+    {
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(label + ": " + status, CreationUiStyles.Caption);
+        bool hasPdfSource = reviewAdventure.map_analysis != null &&
+            reviewAdventure.map_analysis.has_pdf_source;
+        bool hasSource = hasPdfSource || (stageName == "blueprint" && reviewAdventure.has_text_source);
+        bool stageCanRun = status == "failed" || status == "pending" ||
+            (allowComplete && status == "complete");
+        if (stageCanRun && (textReady || !requireTextAnalysis) &&
+            hasSource &&
+            CreationUiStyles.SecondaryButton(actionLabel))
+        {
+            StartCoroutine(RetryJourneyAnalysisStage(route, stageName));
+        }
+        GUILayout.EndHorizontal();
+        if (stageCanRun && !hasSource)
+        {
+            GUILayout.Label("Select the original PDF before running this stage.", CreationUiStyles.Caption);
+        }
+        if (requireTextAnalysis && !textReady)
+        {
+            GUILayout.Label("Extract PDF text before generating the text blueprint.",
+                CreationUiStyles.Caption);
+        }
+        if (!string.IsNullOrEmpty(stageError))
+        {
+            GUILayout.Label(stageError, CreationUiStyles.Caption);
+        }
+    }
+
+    private IEnumerator RetryJourneyAnalysisStage(string route, string stageName)
+    {
+        if (reviewAdventure == null || selectedRuleset == null)
+        {
+            SetError("Open a journey before retrying analysis.");
+            yield break;
+        }
+        BlueprintStageDto blueprintStage = null;
+        if (reviewAdventure.analysis_stages == null)
+        {
+            SetError("This journey has no staged analysis record.");
+            yield break;
+        }
+        if (stageName == "blueprint")
+        {
+            if (reviewAdventure.analysis_stages.blueprint == null)
+            {
+                reviewAdventure.analysis_stages.blueprint = new BlueprintStageDto();
+            }
+            blueprintStage = reviewAdventure.analysis_stages.blueprint;
+            blueprintStage.status = "running";
+            blueprintStage.error = "";
+            SetAnalysisStageState("text_analysis", "running", "");
+        }
+        else
+        {
+            SetAnalysisStageState(stageName, "running", "");
+        }
+        string path = JourneyAnalysisPath() + "/" + route;
+        bool failed = false;
+        yield return SendRequest("POST", path, "{}", (status, response) => {
+            if (!IsSuccess(status))
+            {
+                failed = true;
+                SetAnalysisStageState(stageName, "failed", response);
+                if (stageName == "blueprint")
+                {
+                    SetAnalysisStageState("text_analysis", "failed", response);
+                }
+                if (blueprintStage != null)
+                {
+                    blueprintStage.status = "failed";
+                    blueprintStage.error = response;
+                }
+                SetError(response);
+                return;
+            }
+            AdventureRecordResponseDto result = JsonUtility.FromJson<AdventureRecordResponseDto>(response);
+            if (result == null || result.adventure == null)
+            {
+                failed = true;
+                SetAnalysisStageState(
+                    stageName, "failed", "The service returned invalid analysis results.");
+                if (stageName == "blueprint")
+                {
+                    SetAnalysisStageState(
+                        "text_analysis", "failed", "The service returned invalid analysis results.");
+                }
+                if (blueprintStage != null)
+                {
+                    blueprintStage.status = "failed";
+                    blueprintStage.error = "The service returned invalid analysis results.";
+                }
+                SetError("The service returned invalid analysis results.");
+                return;
+            }
+            UpdateReviewAdventure(result.adventure);
+        });
+        if (!failed)
+        {
+            sceneAssetReadiness = null;
+        }
+    }
+
+    private void SetAnalysisStageState(string stageName, string status, string error)
+    {
+        if (reviewAdventure == null || reviewAdventure.analysis_stages == null)
+        {
+            return;
+        }
+        if (stageName == "extraction" && reviewAdventure.analysis_stages.extraction != null)
+        {
+            reviewAdventure.analysis_stages.extraction.status = status;
+            reviewAdventure.analysis_stages.extraction.error = error;
+        }
+        else if (stageName == "image_analysis" && reviewAdventure.analysis_stages.image_analysis != null)
+        {
+            reviewAdventure.analysis_stages.image_analysis.status = status;
+            reviewAdventure.analysis_stages.image_analysis.error = error;
+        }
+        else if (stageName == "text_analysis" && reviewAdventure.analysis_stages.text_analysis != null)
+        {
+            reviewAdventure.analysis_stages.text_analysis.status = status;
+            reviewAdventure.analysis_stages.text_analysis.error = error;
+        }
+        else
+        {
+            NarrativeStageDto stage = null;
+            if (stageName == "narrative_metadata") stage = reviewAdventure.analysis_stages.narrative_metadata;
+            else if (stageName == "narrative_locations") stage = reviewAdventure.analysis_stages.narrative_locations;
+            else if (stageName == "narrative_entities") stage = reviewAdventure.analysis_stages.narrative_entities;
+            else if (stageName == "narrative_location_evidence")
+                stage = reviewAdventure.analysis_stages.narrative_location_evidence;
+            else if (stageName == "narrative_relationships")
+                stage = reviewAdventure.analysis_stages.narrative_relationships;
+            if (stage != null)
+            {
+                stage.status = status;
+                stage.error = error;
+            }
+        }
+    }
+
+    private void DrawBlueprintDetails(SceneBlueprintDto blueprint)
+    {
+        GUILayout.Label("Blueprint revision: " + blueprint.revision +
+            (blueprint.partial ? " (partial)" : ""), CreationUiStyles.Caption);
+        DrawBlueprintLayout(blueprint.layout, blueprint.locations);
+        foreach (string error in blueprint.errors ?? new string[0])
+        {
+            GUILayout.Label("Analysis note: " + error, CreationUiStyles.Caption);
+        }
+        foreach (BlueprintLocationDto location in blueprint.locations ?? new BlueprintLocationDto[0])
+        {
+            GUILayout.Label(location.name, CreationUiStyles.Section);
+            foreach (BlueprintComponentDto component in location.components ?? new BlueprintComponentDto[0])
+            {
+                GUILayout.Label(component.kind + ": " + component.description +
+                    " (" + component.certainty + ")", CreationUiStyles.Body);
+                foreach (BlueprintEvidenceDto evidence in component.evidence ?? new BlueprintEvidenceDto[0])
+                {
+                    string source = (evidence.page > 0 ? "Page " + evidence.page : "Journey text") +
+                        " / " + evidence.stage;
+                    if (!string.IsNullOrEmpty(evidence.quote))
+                    {
+                        source += ": " + evidence.quote;
+                    }
+                    GUILayout.Label(source, CreationUiStyles.Caption);
+                }
+            }
+            foreach (BlueprintConflictDto conflict in location.conflicts ?? new BlueprintConflictDto[0])
+            {
+                GUILayout.Label("Potential conflict: " + conflict.reason, CreationUiStyles.Caption);
+            }
+        }
+        foreach (BlueprintComponentDto component in blueprint.unassigned ?? new BlueprintComponentDto[0])
+        {
+            GUILayout.Label("Unassigned: " + component.kind + ": " + component.description, CreationUiStyles.Caption);
+        }
+    }
+
+    private void DrawBlueprintLayout(BlueprintLayoutDto layout, BlueprintLocationDto[] locations)
+    {
+        GUILayout.Label("2D adventure blueprint (space squares only; not a playable tactical map)",
+            CreationUiStyles.Section);
+        if (layout == null || layout.width <= 0 || layout.height <= 0)
+        {
+            GUILayout.Label("No spatial overview is available yet.", CreationUiStyles.Caption);
+            return;
+        }
+        GUILayout.Label(layout.status == "generated"
+            ? "Space positions and connections are inferred proposals."
+            : "Arrangement and connections are unknown; squares are listed for display only.",
+            CreationUiStyles.Caption);
+        for (int y = 0; y < layout.height; y++)
+        {
+            GUILayout.BeginHorizontal();
+            for (int x = 0; x < layout.width; x++)
+            {
+                BlueprintSpaceDto space = null;
+                foreach (BlueprintSpaceDto candidate in layout.spaces ?? new BlueprintSpaceDto[0])
+                {
+                    if (candidate.x == x && candidate.y == y)
+                    {
+                        space = candidate;
+                        break;
+                    }
+                }
+                string label = "";
+                if (space != null)
+                {
+                    foreach (BlueprintLocationDto location in locations ?? new BlueprintLocationDto[0])
+                    {
+                        if (location.id == space.location_id)
+                        {
+                            label = location.name + "\n" + space.certainty;
+                            break;
+                        }
+                    }
+                }
+                GUILayout.Box(label, GUILayout.Width(76f), GUILayout.Height(52f));
+            }
+            GUILayout.EndHorizontal();
+        }
+        foreach (BlueprintConnectionDto connection in layout.connections ?? new BlueprintConnectionDto[0])
+        {
+            GUILayout.Label("Inferred connection: " + connection.from_location_id +
+                " -> " + connection.to_location_id, CreationUiStyles.Caption);
+        }
+    }
+
+    private void DrawSceneAssetWorkflow()
+    {
+        GUILayout.Label("Visual asset readiness", CreationUiStyles.Section);
+        if (sceneAssetReadiness == null)
+        {
+            if (CreationUiStyles.SecondaryButton("Check asset readiness"))
+            {
+                StartCoroutine(LoadSceneAssetReadiness(selectedBlueprintLocationId));
+            }
+        }
+        else
+        {
+            GUILayout.Label("Asset availability is separate from the 2D space squares.",
+                CreationUiStyles.Caption);
+            foreach (string blocker in sceneAssetReadiness.blockers ?? new string[0])
+            {
+                GUILayout.Label("Blocked: " + blocker, CreationUiStyles.Caption);
+            }
+            foreach (SceneAssetMatchDto match in sceneAssetReadiness.matches ?? new SceneAssetMatchDto[0])
+            {
+                string assetName = string.IsNullOrEmpty(match.name) ? match.resource : match.name;
+                GUILayout.Label("Available " + match.asset_id + ": " + assetName, CreationUiStyles.Caption);
+            }
+            foreach (MissingSceneAssetDto missing in sceneAssetReadiness.unresolved ?? new MissingSceneAssetDto[0])
+            {
+                GUILayout.Label("Missing " + missing.kind + ": " + missing.description, CreationUiStyles.Caption);
+            }
+            GUILayout.Label(sceneAssetReadiness.ready ? "All visual components are ready." :
+                "Playable 3D tactical-map generation remains blocked until readiness passes.",
+                CreationUiStyles.Status);
+        }
+
+        SceneAssetGenerationDto generation = reviewAdventure.asset_generation;
+        if (generation != null)
+        {
+            GUILayout.Label("Asset proposals: " + (generation.status ?? "not started") +
+                (string.IsNullOrEmpty(generation.error) ? "" : " - " + generation.error),
+                CreationUiStyles.Caption);
+            var proposals = generation.proposals ?? new SceneAssetProposalDto[0];
+            for (int i = 0; i < proposals.Length; i++)
+            {
+                SceneAssetProposalDto proposal = proposals[i];
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(proposal.name + " (" + proposal.status + ")", CreationUiStyles.Caption);
+                if (CreationUiStyles.SecondaryButton("Preview"))
+                {
+                    OpenAssetPreviewModal(i);
+                }
+                if (!pollingRegenerationJob && CreationUiStyles.SecondaryButton("Regenerate"))
+                {
+                    StartCoroutine(StartRegeneration("asset", proposal.proposal_id, false));
+                }
+                if (proposal.status == "draft")
+                {
+                    if (CreationUiStyles.SecondaryButton("Accept"))
+                    {
+                        StartCoroutine(ReviewSceneAssetProposal(proposal.proposal_id, "accept"));
+                    }
+                    if (CreationUiStyles.SecondaryButton("Reject"))
+                    {
+                        StartCoroutine(ReviewSceneAssetProposal(proposal.proposal_id, "reject"));
+                    }
+                }
+                GUILayout.EndHorizontal();
+            }
+            if (proposals.Length > 0 && !pollingRegenerationJob &&
+                CreationUiStyles.SecondaryButton("Regenerate all asset drafts"))
+            {
+                StartCoroutine(StartRegeneration("asset", "", true));
+            }
+            if (generation.status == "failed")
+            {
+                GUILayout.Label("Generation failed: " + (string.IsNullOrEmpty(generation.error) ? "Asset generation failed." : generation.error), CreationUiStyles.Status);
+                if (CreationUiStyles.SecondaryButton("Retry asset generation"))
+                {
+                    StartCoroutine(StartSceneAssetGeneration(selectedBlueprintLocationId));
+                }
+            }
+        }
+        bool hasMissing = sceneAssetReadiness != null && sceneAssetReadiness.unresolved != null &&
+            sceneAssetReadiness.unresolved.Length > 0;
+        BlueprintStageDto blueprintStage = reviewAdventure.analysis_stages != null
+            ? reviewAdventure.analysis_stages.blueprint : null;
+        bool blueprintComplete = blueprintStage != null && blueprintStage.status == "complete" &&
+            blueprintStage.result != null && !blueprintStage.result.partial;
+        if (hasMissing && blueprintComplete && (generation == null || generation.status != "running") &&
+            CreationUiStyles.SecondaryButton("Generate missing visual assets"))
+        {
+            StartCoroutine(StartSceneAssetGeneration(selectedBlueprintLocationId));
+        }
+    }
+
+    private IEnumerator LoadSceneAssetReadiness(string locationId)
+    {
+        if (selectedRuleset == null || reviewAdventure == null)
+        {
+            yield break;
+        }
+        string path = JourneyAnalysisPath() + "/readiness";
+        var body = new SceneAssetReadinessRequestDto { location_id = locationId };
+        yield return SendRequest("POST", path, JsonUtility.ToJson(body), (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(response);
+                return;
+            }
+            sceneAssetReadiness = JsonUtility.FromJson<SceneAssetReadinessDto>(response);
+            if (sceneAssetReadiness == null)
+            {
+                SetError("The service returned invalid scene readiness data.");
+            }
+        });
+    }
+
+    private IEnumerator StartRegeneration(string targetKind, string targetId, bool allDrafts)
+    {
+        if (reviewAdventure == null || selectedRuleset == null)
+        {
+            SetError("Open a journey before regenerating content.");
+            yield break;
+        }
+        string sourceRevision = reviewAdventure.source_revision ?? "";
+        string body;
+        if (allDrafts)
+        {
+            body = "{\"target_kind\":\"" + targetKind +
+                "\",\"source_revision\":\"" + sourceRevision + "\",\"all_drafts\":true}";
+        }
+        else
+        {
+            body = JsonUtility.ToJson(new RegenerationRequestDto {
+                target_kind = targetKind,
+                target_id = targetId,
+                source_revision = sourceRevision,
+                all_drafts = false,
+            });
+        }
+        RegenerationJobDto started = null;
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/regeneration/jobs", body,
+            (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                started = JsonUtility.FromJson<RegenerationJobDto>(response);
+            });
+        if (started == null || string.IsNullOrEmpty(started.job_id))
+        {
+            if (string.IsNullOrEmpty(errorMessage))
+            {
+                SetError("The service returned an invalid regeneration job.");
+            }
+            yield break;
+        }
+        regenerationJobId = started.job_id;
+        regenerationStatus = "running";
+        regenerationError = "";
+        pollingRegenerationJob = true;
+        yield return PollRegenerationJob(started.job_id);
+    }
+
+    private IEnumerator PollRegenerationJob(string jobId)
+    {
+        string path = JourneyAnalysisPath() + "/regeneration/jobs/" +
+            Uri.EscapeDataString(jobId);
+        while (true)
+        {
+            yield return new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds);
+            RegenerationJobDto result = null;
+            bool requestFailed = false;
+            yield return SendRequest("GET", path, null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    requestFailed = true;
+                    return;
+                }
+                result = JsonUtility.FromJson<RegenerationJobDto>(response);
+            });
+            if (requestFailed)
+            {
+                continue;
+            }
+            if (result == null || string.IsNullOrEmpty(result.status))
+            {
+                SetError("The service returned an invalid regeneration status.");
+                continue;
+            }
+            regenerationStatus = result.status;
+            regenerationError = result.error ?? "";
+            if (result.targets != null)
+            {
+                foreach (RegenerationTargetDto target in result.targets)
+                {
+                    if (target.status == "failed" || target.status == "stale")
+                    {
+                        regenerationError = target.target_id + ": " + target.error;
+                    }
+                }
+            }
+            if (result.status == "running")
+            {
+                continue;
+            }
+            pollingRegenerationJob = false;
+            if (result.status == "failed")
+            {
+                SetError(string.IsNullOrEmpty(regenerationError) ?
+                    "Regeneration failed." : regenerationError);
+            }
+            else if (result.status != "complete")
+            {
+                SetError("The service returned an invalid regeneration status.");
+            }
+            else
+            {
+                yield return LoadAdventureReview(reviewAdventure.id);
+            }
+            yield break;
+        }
+    }
+
+    private IEnumerator StartSceneAssetGeneration(string locationId)
+    {
+        if (reviewAdventure == null || selectedRuleset == null)
+        {
+            yield break;
+        }
+        SceneAssetJobDto started = null;
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/assets/jobs",
+            JsonUtility.ToJson(new SceneGenerationRequestDto { location_id = locationId }),
+            (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                started = JsonUtility.FromJson<SceneAssetJobDto>(response);
+            });
+        if (started == null || string.IsNullOrEmpty(started.job_id))
+        {
+            if (string.IsNullOrEmpty(errorMessage))
+            {
+                SetError("The service returned an invalid asset-generation job.");
+            }
+            yield break;
+        }
+        if (reviewAdventure.asset_generation == null)
+        {
+            reviewAdventure.asset_generation = new SceneAssetGenerationDto();
+        }
+        reviewAdventure.asset_generation.status = "running";
+        reviewAdventure.asset_generation.job_id = started.job_id;
+        pollingSceneAssetJob = true;
+        yield return PollSceneAssetGeneration(locationId, started.job_id);
+    }
+
+    private IEnumerator PollSceneAssetGeneration(string locationId, string jobId)
+    {
+        string path = JourneyAnalysisPath() + "/assets/jobs/" + Uri.EscapeDataString(jobId);
+        while (true)
+        {
+            yield return new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds);
+            SceneAssetJobDto result = null;
+            bool requestFailed = false;
+            yield return SendRequest("GET", path, null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    requestFailed = true;
+                    return;
+                }
+                result = JsonUtility.FromJson<SceneAssetJobDto>(response);
+            });
+            if (requestFailed)
+            {
+                continue;
+            }
+            if (result == null || string.IsNullOrEmpty(result.status))
+            {
+                SetError("The service returned an invalid asset-generation status.");
+                continue;
+            }
+            if (result.status == "running")
+            {
+                continue;
+            }
+            if (reviewAdventure.asset_generation == null)
+            {
+                reviewAdventure.asset_generation = new SceneAssetGenerationDto();
+            }
+            reviewAdventure.asset_generation.status = result.status;
+            reviewAdventure.asset_generation.error = result.error;
+            reviewAdventure.asset_generation.proposals = result.proposals ?? new SceneAssetProposalDto[0];
+            reviewAdventure.asset_generation.job_id = jobId;
+            if (result.status == "failed")
+            {
+                SetError(string.IsNullOrEmpty(result.error) ? "Asset proposal generation failed." : result.error);
+            }
+            else if (result.status != "complete")
+            {
+                SetError("The service returned an invalid asset-generation status.");
+            }
+            else
+            {
+                yield return LoadSceneAssetReadiness(locationId);
+            }
+            pollingSceneAssetJob = false;
+            yield break;
+        }
+    }
+
+    private IEnumerator ReviewSceneAssetProposal(string proposalId, string decision)
+    {
+        if (string.IsNullOrEmpty(proposalId))
+        {
+            SetError("The selected asset proposal has no ID.");
+            yield break;
+        }
+        var body = new SceneAssetReviewRequestDto {
+            proposal_ids = new[] { proposalId }, decision = decision
+        };
+        bool reviewed = false;
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/assets/review",
+            JsonUtility.ToJson(body), (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                AdventureRecordResponseDto result = JsonUtility.FromJson<AdventureRecordResponseDto>(response);
+                if (result == null || result.adventure == null)
+                {
+                    SetError("The service returned invalid asset review data.");
+                    return;
+                }
+                UpdateReviewAdventure(result.adventure);
+                reviewed = true;
+                if (assetPreviewModalOpen && assetTurntablePreview != null && reviewAdventure?.asset_generation?.proposals != null)
+                {
+                    var pList = reviewAdventure.asset_generation.proposals;
+                    if (pList.Length > 0)
+                    {
+                        currentAssetProposalIndex = Mathf.Clamp(currentAssetProposalIndex, 0, pList.Length - 1);
+                        assetTurntablePreview.DisplayMesh(pList[currentAssetProposalIndex].mesh, pList[currentAssetProposalIndex].name);
+                    }
+                    else
+                    {
+                        CloseAssetPreviewModal();
+                    }
+                }
+            });
+        if (reviewed)
+        {
+            yield return LoadSceneAssetReadiness(selectedBlueprintLocationId);
+        }
+    }
+
+    private void DrawSceneDraftWorkflow()
+    {
+        SceneDraftGenerationDto generation = reviewAdventure.scene_generation;
+        if (generation != null)
+        {
+            GUILayout.Label("Scene generation: " + (generation.status ?? "not started") +
+                (string.IsNullOrEmpty(generation.error) ? "" : " - " + generation.error),
+                CreationUiStyles.Caption);
+            foreach (string warning in generation.warnings ?? new string[0])
+            {
+                GUILayout.Label("Warning: " + warning, CreationUiStyles.Caption);
+            }
+            foreach (SceneDraftDto draft in generation.drafts ?? new SceneDraftDto[0])
+            {
+                if (!pollingRegenerationJob && CreationUiStyles.SecondaryButton("Regenerate"))
+                {
+                    StartCoroutine(StartRegeneration("scene", draft.draft_id, false));
+                }
+                if (!string.IsNullOrEmpty(draft.fallback_reason))
+                {
+                    GUILayout.Label("Fallback draft: " + draft.fallback_reason, CreationUiStyles.Caption);
+                }
+                if (draft.status == "pending_review")
+                {
+                    DrawSceneDraft(draft);
+                }
+                else if (draft.review_status == "accepted")
+                {
+                    GUILayout.Label("An accepted scene is ready for tactical and immersive play. " +
+                        "Existing map reviews and links are preserved.", CreationUiStyles.Status);
+                }
+            }
+            if ((generation.drafts ?? new SceneDraftDto[0]).Length > 0 &&
+                !pollingRegenerationJob &&
+                CreationUiStyles.SecondaryButton("Regenerate all scene drafts"))
+            {
+                StartCoroutine(StartRegeneration("scene", "", true));
+            }
+            if (!string.IsNullOrEmpty(regenerationStatus))
+            {
+                GUILayout.Label(
+                    "Regeneration: " + regenerationStatus +
+                    (string.IsNullOrEmpty(regenerationError) ? "" : " - " + regenerationError),
+                    CreationUiStyles.Status);
+            }
+        }
+        BlueprintStageDto blueprintStage = reviewAdventure.analysis_stages != null
+            ? reviewAdventure.analysis_stages.blueprint : null;
+        bool blueprintLayoutReady = blueprintStage != null && blueprintStage.result != null &&
+            blueprintStage.result.layout != null && blueprintStage.result.layout.status == "generated";
+        if (!blueprintLayoutReady)
+        {
+            GUILayout.Label("Playable scene generation needs a generated 2D space layout.",
+                CreationUiStyles.Caption);
+        }
+        bool ready = sceneAssetReadiness != null && sceneAssetReadiness.ready && blueprintLayoutReady;
+        if (ready && (generation == null || generation.status != "running") &&
+            (generation == null || generation.drafts == null ||
+             Array.Find(generation.drafts, item => item.status == "pending_review") == null) &&
+            (reviewAdventure.generated_scene == null ||
+             reviewAdventure.generated_scene.review_status != "accepted") &&
+            CreationUiStyles.PrimaryButton("Generate playable 3D map draft"))
+        {
+            StartCoroutine(StartSceneDraftGeneration(selectedBlueprintLocationId));
+        }
+    }
+
+    private void DrawSceneDraft(SceneDraftDto draft)
+    {
+        GUILayout.Label("Scene draft for review (" + draft.geometry_certainty + ")", CreationUiStyles.Section);
+        if (draft.grid != null)
+        {
+            GUILayout.Label(draft.grid.width + " x " + draft.grid.height + " cells; entry " +
+                (draft.entry_anchor == null ? "missing" :
+                    draft.entry_anchor.x + ", " + draft.entry_anchor.y), CreationUiStyles.Caption);
+            DrawSceneDraftGrid(draft);
+        }
+        foreach (ScenePlacementDto placement in draft.placements ?? new ScenePlacementDto[0])
+        {
+            GUILayout.Label(placement.component_id + " at " + placement.x + ", " + placement.y +
+                " (" + placement.certainty + ")", CreationUiStyles.Caption);
+        }
+        GUILayout.BeginHorizontal();
+        if (CreationUiStyles.PrimaryButton("Accept scene"))
+        {
+            StartCoroutine(ReviewSceneDraft(draft, true));
+        }
+        if (CreationUiStyles.SecondaryButton("Reject scene"))
+        {
+            StartCoroutine(ReviewSceneDraft(draft, false));
+        }
+        GUILayout.EndHorizontal();
+    }
+
+    private void DrawSceneDraftGrid(SceneDraftDto draft)
+    {
+        MapGridDto grid = draft.grid;
+        if (grid == null || grid.cells == null || grid.width < 1 || grid.height < 1)
+        {
+            return;
+        }
+        float size = Mathf.Min(24f, 480f / Mathf.Max(grid.width, grid.height));
+        Rect rect = GUILayoutUtility.GetRect(grid.width * size, grid.height * size, GUILayout.ExpandWidth(false));
+        Color previous = GUI.color;
+        foreach (MapCellDto cell in grid.cells)
+        {
+            GUI.color = cell.kind == "wall" ? new Color(0.28f, 0.26f, 0.24f) :
+                cell.kind == "door" ? new Color(0.65f, 0.48f, 0.22f) :
+                cell.kind == "floor" ? new Color(0.62f, 0.58f, 0.5f) :
+                new Color(0.18f, 0.18f, 0.18f);
+            GUI.DrawTexture(new Rect(rect.x + cell.x * size,
+                rect.y + (grid.height - 1 - cell.y) * size,
+                Mathf.Max(1f, size - 1f), Mathf.Max(1f, size - 1f)), Texture2D.whiteTexture);
+        }
+        GUI.color = new Color(0.95f, 0.78f, 0.25f);
+        foreach (ScenePlacementDto placement in draft.placements ?? new ScenePlacementDto[0])
+        {
+            GUI.DrawTexture(new Rect(rect.x + placement.x * size + size * 0.3f,
+                rect.y + (grid.height - 1 - placement.y) * size + size * 0.3f,
+                size * 0.4f, size * 0.4f), Texture2D.whiteTexture);
+        }
+        GUI.color = previous;
+    }
+
+    private IEnumerator StartSceneDraftGeneration(string locationId)
+    {
+        SceneDraftJobDto started = null;
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/scene-drafts/jobs",
+            JsonUtility.ToJson(new SceneGenerationRequestDto { location_id = locationId }),
+            (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                started = JsonUtility.FromJson<SceneDraftJobDto>(response);
+            });
+        if (started == null || string.IsNullOrEmpty(started.job_id))
+        {
+            if (string.IsNullOrEmpty(errorMessage))
+            {
+                SetError("The service returned an invalid scene-generation job.");
+            }
+            yield break;
+        }
+        if (reviewAdventure.scene_generation == null)
+        {
+            reviewAdventure.scene_generation = new SceneDraftGenerationDto();
+        }
+        reviewAdventure.scene_generation.status = "running";
+        reviewAdventure.scene_generation.job_id = started.job_id;
+        pollingSceneDraftJob = true;
+        yield return PollSceneDraftGeneration(started.job_id);
+    }
+
+    private IEnumerator PollSceneDraftGeneration(string jobId)
+    {
+        string path = JourneyAnalysisPath() + "/scene-drafts/jobs/" + Uri.EscapeDataString(jobId);
+        while (true)
+        {
+            yield return new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds);
+            SceneDraftJobDto result = null;
+            bool requestFailed = false;
+            yield return SendRequest("GET", path, null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    requestFailed = true;
+                    return;
+                }
+                result = JsonUtility.FromJson<SceneDraftJobDto>(response);
+            });
+            if (requestFailed || result == null || string.IsNullOrEmpty(result.status))
+            {
+                if (!requestFailed)
+                {
+                    SetError("The service returned an invalid scene-generation status.");
+                }
+                continue;
+            }
+            if (result.status == "running")
+            {
+                continue;
+            }
+            if (reviewAdventure.scene_generation == null)
+            {
+                reviewAdventure.scene_generation = new SceneDraftGenerationDto();
+            }
+            reviewAdventure.scene_generation.status = result.status;
+            reviewAdventure.scene_generation.error = result.error;
+            reviewAdventure.scene_generation.drafts = result.drafts ?? new SceneDraftDto[0];
+            reviewAdventure.scene_generation.job_id = jobId;
+            if (result.status == "failed")
+            {
+                SetError(string.IsNullOrEmpty(result.error) ? "Scene generation failed." : result.error);
+            }
+            else if (result.status != "complete")
+            {
+                SetError("The service returned an invalid scene-generation status.");
+            }
+            pollingSceneDraftJob = false;
+            yield break;
+        }
+    }
+
+    private IEnumerator ReviewSceneDraft(SceneDraftDto draft, bool accept)
+    {
+        object body = accept
+            ? (object)new SceneDraftReviewRequestDto {
+                draft_id = draft.draft_id, decision = "accept", grid = draft.grid,
+                entry_anchor = draft.entry_anchor, placements = draft.placements,
+            }
+            : new SceneDraftRejectRequestDto { draft_id = draft.draft_id, decision = "reject" };
+        bool reviewed = false;
+        yield return SendRequest("POST", JourneyAnalysisPath() + "/scene-drafts/review",
+            JsonUtility.ToJson(body), (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+                AdventureRecordResponseDto result = JsonUtility.FromJson<AdventureRecordResponseDto>(response);
+                if (result == null || result.adventure == null)
+                {
+                    SetError("The service returned invalid scene-review data.");
+                    return;
+                }
+                UpdateReviewAdventure(result.adventure);
+                reviewed = true;
+            });
+        if (reviewed && accept)
+        {
+            sceneAssetReadiness = null;
+        }
+    }
+
+    private string JourneyAnalysisPath()
+    {
+        return "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(reviewAdventure.id) + "/analysis";
+    }
+
+    private void UpdateReviewAdventure(AdventureOptionDto adventure)
+    {
+        reviewAdventure = adventure;
+        reviewAdventure.locations = reviewAdventure.locations ?? new AdventureLocationDto[0];
+        AddAdventure(adventure);
+        if (selectedAdventure != null && selectedAdventure.id == adventure.id)
+        {
+            selectedAdventure = adventure;
+        }
+        InitializeSceneLocation(adventure);
+    }
+
+    private void InitializeSceneLocation(AdventureOptionDto adventure)
+    {
+        if (adventure.analysis_stages == null || adventure.analysis_stages.blueprint == null ||
+            adventure.analysis_stages.blueprint.result == null)
+        {
+            return;
+        }
+        BlueprintLocationDto[] locations =
+            adventure.analysis_stages.blueprint.result.locations ?? new BlueprintLocationDto[0];
+        bool selectedLocationExists = false;
+        foreach (BlueprintLocationDto location in locations)
+        {
+            if (location.id == selectedBlueprintLocationId)
+            {
+                selectedLocationExists = true;
+                break;
+            }
+        }
+        if (!selectedLocationExists)
+        {
+            selectedBlueprintLocationId = "";
+        }
+        if (selectedBlueprintLocationId.Length == 0)
+        {
+            string workflowLocation = adventure.scene_generation != null &&
+                !string.IsNullOrEmpty(adventure.scene_generation.location_id)
+                    ? adventure.scene_generation.location_id
+                    : adventure.asset_generation != null
+                        ? adventure.asset_generation.location_id
+                        : "";
+            foreach (BlueprintLocationDto location in locations)
+            {
+                if (!string.IsNullOrEmpty(workflowLocation) && location.id == workflowLocation)
+                {
+                    selectedBlueprintLocationId = location.id;
+                    break;
+                }
+            }
+        }
+        if (selectedBlueprintLocationId.Length == 0)
+        {
+            BlueprintStartingLocationDto[] starts =
+                adventure.analysis_stages.blueprint.result.starting_locations ??
+                new BlueprintStartingLocationDto[0];
+            if (starts.Length == 1 && starts[0].source_supported)
+            {
+                selectedBlueprintLocationId = starts[0].location_id;
+            }
+        }
+        if (selectedBlueprintLocationId.Length == 0 && locations.Length > 0)
+        {
+            // Asset proposals are component-level and can be previewed before
+            // the optional spatial layout has been reviewed.
+            selectedBlueprintLocationId = locations[0].id;
+        }
+    }
+
+    private IEnumerator RetryJourneyMapAnalysis(string requestBody)
+    {
+        if (reviewAdventure == null || selectedRuleset == null)
+        {
+            SetError("Open a journey before retrying map analysis.");
+            yield break;
+        }
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(reviewAdventure.id) + "/analyze-maps";
+        analyzingJourneyMaps = true;
+        string jobId = null;
+        yield return SendRequest("POST", path + "/jobs", requestBody, (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(string.IsNullOrEmpty(response) ? "Unable to start map analysis; check the local service connection." : response);
+                return;
+            }
+            MapAnalysisJobDto job = JsonUtility.FromJson<MapAnalysisJobDto>(response);
+            if (job == null || string.IsNullOrEmpty(job.job_id))
+            {
+                SetError("The service returned an invalid map analysis job.");
+                return;
+            }
+            jobId = job.job_id;
+        });
+        while (!string.IsNullOrEmpty(jobId))
+        {
+            yield return new WaitForSecondsRealtime(MapAnalysisPollIntervalSeconds);
+            MapAnalysisJobDto result = null;
+            bool requestFailed = false;
+            yield return SendRequest("GET", path + "/jobs/" + Uri.EscapeDataString(jobId), null, (status, response) => {
+                if (!IsSuccess(status))
+                {
+                    SetError(string.IsNullOrEmpty(response) ? "Unable to check map analysis; check the local service connection." : response);
+                    requestFailed = true;
+                    return;
+                }
+                result = JsonUtility.FromJson<MapAnalysisJobDto>(response);
+            });
+            if (requestFailed)
+            {
+                break;
+            }
+            if (result == null || string.IsNullOrEmpty(result.status))
+            {
+                SetError("The service returned an invalid map analysis status.");
+                break;
+            }
+            if (result.status == "running")
+            {
+                continue;
+            }
+            if (result.status == "failed")
+            {
+                SetError(string.IsNullOrEmpty(result.message) ? "Map analysis failed." : result.message);
+                break;
+            }
+            if (result.status != "complete" || result.adventure == null)
+            {
+                SetError("The service returned an invalid map analysis result.");
+                break;
+            }
+            AddAdventure(result.adventure);
+            if (selectedAdventure != null && selectedAdventure.id == result.adventure.id)
+            {
+                selectedAdventure = result.adventure;
+            }
+            var oldLocations = reviewAdventure.locations;
+            var newLocations = result.adventure.locations ?? new AdventureLocationDto[0];
+            bool wasFallback = reviewLocationIndex == oldLocations.Length;
+            for (int i = 0; i < newLocations.Length; i++)
+            {
+                foreach (AdventureLocationDto oldLocation in oldLocations)
+                {
+                    if (oldLocation.id == newLocations[i].id)
+                    {
+                        newLocations[i] = oldLocation;
+                        break;
+                    }
+                }
+            }
+            reviewAdventure.locations = newLocations;
+            reviewAdventure.map_analysis = result.adventure.map_analysis;
+            reviewAdventure.analysis_stages = result.adventure.analysis_stages;
+            reviewAdventure.asset_generation = result.adventure.asset_generation;
+            reviewAdventure.scene_generation = result.adventure.scene_generation;
+            reviewAdventure.generated_scene = result.adventure.generated_scene;
+            InitializeSceneLocation(reviewAdventure);
+            if (wasFallback)
+            {
+                reviewLocationIndex = newLocations.Length;
+            }
+            break;
+        }
+        analyzingJourneyMaps = false;
+    }
+
+    private void DrawReviewSaveControls()
+    {
+        if (CreationUiStyles.PrimaryButton("Save map review"))
+        {
+            StartCoroutine(SaveMapReview());
+        }
+        if (CreationUiStyles.TertiaryButton("Discard changes and return"))
+        {
+            StartCoroutine(LoadAdventures());
+        }
+    }
+
+    private void DrawNarrativeReview()
+    {
+        GUILayout.Label("Adventure-wide narrative fallback", CreationUiStyles.Section);
+        GUILayout.Label("This board may contain multiple areas. Select a walkable entry tile.", CreationUiStyles.Caption);
+        NarrativeTileDto[] tiles = reviewFallback.tiles ?? new NarrativeTileDto[0];
+        if (tiles.Length == 0)
+        {
+            GUILayout.Label("Narrative synthesis produced no tiles; a fallback entry cannot be selected.", CreationUiStyles.Body);
+        }
+        else
+        {
+            int maxX = 0, maxY = 0;
+            foreach (NarrativeTileDto tile in tiles)
+            {
+                maxX = Mathf.Max(maxX, tile.x);
+                maxY = Mathf.Max(maxY, tile.y);
+            }
+            float scale = Mathf.Min(20f, 600f / Mathf.Max(1, maxX + 1));
+            Rect rect = GUILayoutUtility.GetRect((maxX + 1) * scale, (maxY + 1) * scale, GUILayout.ExpandWidth(false));
+            Color previous = GUI.color;
+            foreach (NarrativeTileDto tile in tiles)
+            {
+                GUI.color = tile.walkable ? new Color(0.3f, 0.8f, 0.3f) : new Color(0.35f, 0.35f, 0.35f);
+                GUI.DrawTexture(new Rect(rect.x + tile.x * scale, rect.y + tile.y * scale,
+                    Mathf.Max(1f, scale - 1f), Mathf.Max(1f, scale - 1f)), Texture2D.whiteTexture);
+            }
+            GUI.color = previous;
+            Event current = Event.current;
+            if (current.type == EventType.MouseDown && current.button == 0 && rect.Contains(current.mousePosition))
+            {
+                int x = Mathf.FloorToInt((current.mousePosition.x - rect.x) / scale);
+                int y = Mathf.FloorToInt((current.mousePosition.y - rect.y) / scale);
+                foreach (NarrativeTileDto tile in tiles)
+                {
+                    if (tile.x == x && tile.y == y && tile.walkable)
+                    {
+                        reviewFallback.entry_anchor = new MapPointDto { x = x, y = y };
+                        current.Use();
+                        break;
+                    }
+                }
+            }
+        }
+        GUILayout.Label("Entry tile: " + (reviewFallback.entry_anchor == null ? "not set" :
+            reviewFallback.entry_anchor.x + ", " + reviewFallback.entry_anchor.y), CreationUiStyles.Caption);
+        if (CreationUiStyles.SecondaryButton("Use narrative fallback as starting location"))
+        {
+            reviewAdventure.starting_location = "narrative";
+        }
+        DrawLinks("narrative", reviewFallback.links ?? new MapLinkDto[0],
+            links => reviewFallback.links = links);
+    }
+
+    private void ReplaceReviewGrid(AdventureLocationDto location)
+    {
+        int[] values = new int[6];
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!int.TryParse(reviewGridFields[i], out values[i]))
+            {
+                SetError("Grid dimensions and bounds must be integers.");
+                return;
+            }
+        }
+        int width = values[0], height = values[1];
+        if (width < 1 || height < 1 || width > 128 || height > 128 || width * height > 4096 ||
+            values[2] < 0 || values[3] < 0 || values[4] > location.source.width ||
+            values[5] > location.source.height || values[2] >= values[4] || values[3] >= values[5])
+        {
+            SetError("Grid dimensions or bounds are outside the supported image limits.");
+            return;
+        }
+        MapGridDto oldGrid = location.grid;
+        var previousCells = new Dictionary<string, MapCellDto>();
+        if (oldGrid != null && oldGrid.cells != null)
+        {
+            foreach (MapCellDto cell in oldGrid.cells)
+            {
+                if (cell != null) previousCells[cell.x + "," + cell.y] = cell;
+            }
+        }
+        var cells = new MapCellDto[width * height];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                previousCells.TryGetValue(x + "," + y, out MapCellDto existing);
+                cells[y * width + x] = existing ?? new MapCellDto { x = x, y = y, kind = "void", confidence = 1f };
+            }
+        }
+        location.grid = new MapGridDto {
+            width = width, height = height, bounds = new[] { values[2], values[3], values[4], values[5] },
+            cells = cells, confidence = 1f, status = "pending_review"
+        };
+        location.status = "pending_review";
+    }
+
+    private void DrawMapPreview(AdventureLocationDto location)
+    {
+        if (reviewMapImage == null || reviewMapImageId != location.id)
+        {
+            GUILayout.Label("Loading map image...", CreationUiStyles.Status);
+            return;
+        }
+        float width = Mathf.Min(600f, Mathf.Max(150f, Screen.width - 100f));
+        float height = width * location.source.height / location.source.width;
+        Rect rect = GUILayoutUtility.GetRect(width, height, GUILayout.ExpandWidth(false));
+        GUI.DrawTexture(rect, reviewMapImage, ScaleMode.StretchToFill);
+        MapGridDto grid = location.grid;
+        if (grid == null || grid.cells == null || grid.bounds == null || grid.bounds.Length != 4 ||
+            grid.width < 1 || grid.height < 1)
+        {
+            return;
+        }
+        float left = rect.x + rect.width * grid.bounds[0] / location.source.width;
+        float top = rect.y + rect.height * grid.bounds[1] / location.source.height;
+        float cellWidth = rect.width * (grid.bounds[2] - grid.bounds[0]) / location.source.width / grid.width;
+        float cellHeight = rect.height * (grid.bounds[3] - grid.bounds[1]) / location.source.height / grid.height;
+        Color previous = GUI.color;
+        foreach (MapCellDto cell in grid.cells)
+        {
+            if (cell == null) continue;
+            GUI.color = cell.kind == "wall" ? new Color(1f, 0f, 0f, 0.35f) :
+                cell.kind == "floor" ? new Color(0f, 1f, 0f, 0.2f) :
+                cell.kind == "door" ? new Color(1f, 0.8f, 0f, 0.4f) :
+                cell.kind == "water" ? new Color(0f, 0.5f, 1f, 0.4f) :
+                cell.kind == "obstacle" ? new Color(1f, 0.4f, 0f, 0.4f) :
+                new Color(0f, 0f, 0f, 0.25f);
+            GUI.DrawTexture(new Rect(left + cell.x * cellWidth, top + cell.y * cellHeight,
+                Mathf.Max(1f, cellWidth - 1f), Mathf.Max(1f, cellHeight - 1f)), Texture2D.whiteTexture);
+        }
+        GUI.color = previous;
+        Event current = Event.current;
+        if (current.type != EventType.MouseDown || current.button != 0 || cellWidth <= 0f || cellHeight <= 0f)
+        {
+            return;
+        }
+        int selectedX = Mathf.FloorToInt((current.mousePosition.x - left) / cellWidth);
+        int selectedY = Mathf.FloorToInt((current.mousePosition.y - top) / cellHeight);
+        foreach (MapCellDto cell in grid.cells)
+        {
+            if (cell != null && cell.x == selectedX && cell.y == selectedY)
+            {
+                if (reviewPaintKind == "entry")
+                {
+                    if (cell.kind != "floor" && cell.kind != "door")
+                    {
+                        SetError("Choose a floor or door tile for the entry.");
+                    }
+                    else
+                    {
+                        location.entry_anchor = new MapPointDto { x = selectedX, y = selectedY };
+                    }
+                }
+                else
+                {
+                    cell.kind = reviewPaintKind;
+                    cell.confidence = 1f;
+                    location.status = "pending_review";
+                }
+                current.Use();
+                break;
+            }
+        }
+    }
+
+    private void DrawMapLinks(AdventureLocationDto location)
+    {
+        DrawLinks(location.id, location.links ?? new MapLinkDto[0], links => location.links = links);
+    }
+
+    private void DrawLinks(string sourceId, MapLinkDto[] links, Action<MapLinkDto[]> setLinks)
+    {
+        GUILayout.Label("Transitions", CreationUiStyles.Section);
+        for (int i = 0; i < links.Length; i++)
+        {
+            MapLinkDto link = links[i];
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(link.source.x + "," + link.source.y + " -> " +
+                link.destination_location + " (" + link.destination_entry.x + "," + link.destination_entry.y + ")");
+            if (GUILayout.Button("Remove", GUILayout.Width(70f)))
+            {
+                var remaining = new List<MapLinkDto>(links);
+                remaining.RemoveAt(i);
+                setLinks(remaining.ToArray());
+            }
+            GUILayout.EndHorizontal();
+        }
+        bool narrativeDestination = reviewDestinationIndex == reviewAdventure.locations.Length;
+        string destinationId = narrativeDestination ? "narrative" : reviewAdventure.locations[reviewDestinationIndex].id;
+        string destinationName = narrativeDestination ? "Narrative fallback" : reviewAdventure.locations[reviewDestinationIndex].name;
+        if (CreationUiStyles.SecondaryButton("Destination: " + destinationName))
+        {
+            reviewDestinationIndex = (reviewDestinationIndex + 1) % (reviewAdventure.locations.Length + 1);
+        }
+        GUILayout.Label("Source x, y and destination x, y", CreationUiStyles.Caption);
+        GUILayout.BeginHorizontal();
+        reviewLinkSourceX = GUILayout.TextField(reviewLinkSourceX, GUILayout.Width(60f));
+        reviewLinkSourceY = GUILayout.TextField(reviewLinkSourceY, GUILayout.Width(60f));
+        reviewLinkEntryX = GUILayout.TextField(reviewLinkEntryX, GUILayout.Width(60f));
+        reviewLinkEntryY = GUILayout.TextField(reviewLinkEntryY, GUILayout.Width(60f));
+        GUILayout.EndHorizontal();
+        if (CreationUiStyles.SecondaryButton("Add transition"))
+        {
+            if (!int.TryParse(reviewLinkSourceX, out int sx) || !int.TryParse(reviewLinkSourceY, out int sy) ||
+                !int.TryParse(reviewLinkEntryX, out int dx) || !int.TryParse(reviewLinkEntryY, out int dy))
+            {
+                SetError("Transition coordinates must be integers.");
+            }
+            else
+            {
+                var updated = new List<MapLinkDto>(links);
+                updated.Add(new MapLinkDto {
+                    source = new MapPointDto { x = sx, y = sy },
+                    destination_location = destinationId,
+                    destination_entry = new MapPointDto { x = dx, y = dy }
+                });
+                setLinks(updated.ToArray());
+            }
+        }
+    }
+
+    private IEnumerator SaveMapReview()
+    {
+        var updates = new List<MapLocationReviewDto>();
+        foreach (AdventureLocationDto location in reviewAdventure.locations)
+        {
+            updates.Add(new MapLocationReviewDto {
+                id = location.id, status = location.status,
+                has_grid = location.grid != null, grid = location.grid,
+                has_entry = location.entry_anchor != null, entry_anchor = location.entry_anchor,
+                links = location.links ?? new MapLinkDto[0]
+            });
+        }
+        var body = new AdventureReviewRequestDto {
+            locations = updates.ToArray(), starting_location = reviewAdventure.starting_location ?? "",
+            fallback = new NarrativeFallbackReviewDto {
+                has_entry = reviewFallback.entry_anchor != null, entry_anchor = reviewFallback.entry_anchor,
+                links = reviewFallback.links ?? new MapLinkDto[0]
+            }
+        };
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(reviewAdventure.id) + "/review";
+        yield return SendRequest("PUT", path, JsonUtility.ToJson(body), (status, response) => {
+            if (!IsSuccess(status))
+            {
+                SetError(response);
+                return;
+            }
+            AdventureIngestResponseDto result = JsonUtility.FromJson<AdventureIngestResponseDto>(response);
+            if (result == null || result.adventure == null)
+            {
+                SetError("The service returned an invalid adventure.");
+                return;
+            }
+            AddAdventure(result.adventure);
+            if (selectedAdventure != null && selectedAdventure.id == result.adventure.id)
+            {
+                selectedAdventure = result.adventure;
+            }
+            screen = ClientScreen.Journeys;
+        });
     }
 
     private IEnumerator CreateDraft(string templateId)
@@ -863,6 +3497,13 @@ public sealed class CharacterCreationClient : MonoBehaviour
 
     private IEnumerator LoadDraftList()
     {
+        if (selectedRuleset == null)
+        {
+            SetError("Choose a game before resuming a saved draft.");
+            yield break;
+        }
+        string selectedRulesetId = selectedRuleset.id;
+
         yield return SendRequest(
             "GET",
             "/api/drafts",
@@ -875,8 +3516,17 @@ public sealed class CharacterCreationClient : MonoBehaviour
                     return;
                 }
 
-                savedDrafts = JsonUtility.FromJson<DraftListDto>(response)?.drafts
+                var drafts = JsonUtility.FromJson<DraftListDto>(response)?.drafts
                     ?? new DraftRecordDto[0];
+                var matchingDrafts = new List<DraftRecordDto>();
+                foreach (var saved in drafts)
+                {
+                    if (saved != null && saved.ruleset_id == selectedRulesetId)
+                    {
+                        matchingDrafts.Add(saved);
+                    }
+                }
+                savedDrafts = matchingDrafts.ToArray();
                 screen = ClientScreen.Drafts;
             });
     }
@@ -886,19 +3536,30 @@ public sealed class CharacterCreationClient : MonoBehaviour
         GUILayout.Label("Saved drafts", CreationUiStyles.Title);
         if (savedDrafts.Length == 0)
         {
-            GUILayout.Label("No saved drafts yet.", CreationUiStyles.Body);
+            GUILayout.Label(
+                "No saved drafts for " + selectedRuleset.name + ".",
+                CreationUiStyles.Body);
         }
         foreach (var saved in savedDrafts)
         {
+            GUILayout.BeginHorizontal();
             if (CreationUiStyles.SecondaryButton(
-                saved.name + " - " + saved.ruleset_id))
+                saved.name + " - " + saved.ruleset_id,
+                GUILayout.ExpandWidth(true)))
             {
                 StartCoroutine(ResumeDraft(saved.id, saved.ruleset_id));
             }
+            if (DeleteItemButton("Delete draft"))
+            {
+                pendingDeleteId = saved.id;
+                pendingDeleteName = string.IsNullOrEmpty(saved.name) ? "this draft" : saved.name;
+                pendingDeleteIsJourney = false;
+            }
+            GUILayout.EndHorizontal();
         }
-        if (CreationUiStyles.TertiaryButton("Back"))
+        if (CreationUiStyles.TertiaryButton("Back to creation options"))
         {
-            screen = ClientScreen.Rulesets;
+            screen = ClientScreen.Templates;
         }
     }
 
@@ -933,6 +3594,32 @@ public sealed class CharacterCreationClient : MonoBehaviour
         }
         yield return LoadFlow(rulesetId);
         screen = ClientScreen.Editing;
+    }
+
+    private IEnumerator DeleteDraft(string id)
+    {
+        yield return SendRequest(
+            "DELETE",
+            "/api/drafts/" + Uri.EscapeDataString(id),
+            null,
+            (status, response) =>
+            {
+                if (!IsSuccess(status))
+                {
+                    SetError(response);
+                    return;
+                }
+
+                var remainingDrafts = new List<DraftRecordDto>();
+                foreach (var saved in savedDrafts)
+                {
+                    if (saved != null && saved.id != id)
+                    {
+                        remainingDrafts.Add(saved);
+                    }
+                }
+                savedDrafts = remainingDrafts.ToArray();
+            });
     }
 
     private RulesetOptionDto FindRuleset(string id)
@@ -1824,7 +4511,7 @@ public sealed class CharacterCreationClient : MonoBehaviour
         if (sideBySide)
         {
             GUILayout.BeginVertical(GUI.skin.box, GUILayout.MinWidth(360f));
-            DrawInspectedFeat(visibleOptions, selected);
+            DrawInspectedFeat(field, visibleOptions, selected);
             GUILayout.EndVertical();
             GUILayout.EndHorizontal();
         }
@@ -1832,8 +4519,14 @@ public sealed class CharacterCreationClient : MonoBehaviour
         {
             GUILayout.Space(8);
             GUILayout.BeginVertical(GUI.skin.box);
-            DrawInspectedFeat(visibleOptions, selected);
+            DrawInspectedFeat(field, visibleOptions, selected);
             GUILayout.EndVertical();
+        }
+        if (field.max_selections > 0)
+        {
+            GUILayout.Label(
+                "Selected: " + selected.Count + " / " + field.max_selections,
+                CreationUiStyles.FieldLabel);
         }
     }
 
@@ -1845,6 +4538,7 @@ public sealed class CharacterCreationClient : MonoBehaviour
     }
 
     private void DrawInspectedFeat(
+        CreationFieldDto field,
         List<CreationOptionDto> visibleOptions,
         HashSet<string> selected)
     {
@@ -1892,7 +4586,10 @@ public sealed class CharacterCreationClient : MonoBehaviour
         bool isSelected = selected.Contains(option.id);
         bool hasFailures = HasFeatPrerequisiteFailures(option);
         bool previousEnabled = GUI.enabled;
-        GUI.enabled = previousEnabled && (isSelected || !hasFailures);
+        bool atSelectionLimit = !isSelected &&
+            field.max_selections > 0 &&
+            selected.Count >= field.max_selections;
+        GUI.enabled = previousEnabled && (isSelected || (!hasFailures && !atSelectionLimit));
         string actionLabel = isSelected ? "Remove feat" : "Add feat";
         if (CreationUiStyles.TertiaryButton(actionLabel))
         {
@@ -1909,6 +4606,10 @@ public sealed class CharacterCreationClient : MonoBehaviour
         if (!isSelected && hasFailures)
         {
             GUILayout.Label("This feat cannot be added until its requirements are met.");
+        }
+        else if (!isSelected && atSelectionLimit)
+        {
+            GUILayout.Label("The maximum number of feats for this character has been selected.");
         }
     }
 
@@ -3943,6 +6644,12 @@ public sealed class CharacterCreationClient : MonoBehaviour
             {
                 selected.Clear();
             }
+            else if (!isSelected &&
+                field.max_selections > 0 &&
+                selected.Count >= field.max_selections)
+            {
+                return;
+            }
             selected.Add(option.id);
         }
         else if (field.multiple)
@@ -4352,6 +7059,8 @@ public sealed class CharacterCreationClient : MonoBehaviour
 
     private IEnumerator FinalizeCharacter()
     {
+        characterId = "";
+        assembledParty = null;
         yield return SendRequest(
             "POST",
             "/api/drafts/" + Uri.EscapeDataString(draftId) + "/finalize",
@@ -4370,6 +7079,16 @@ public sealed class CharacterCreationClient : MonoBehaviour
         {
             yield break;
         }
+        if (selectedAdventure != null)
+        {
+            yield return AssembleAdventureParty();
+            if (assembledParty == null)
+            {
+                yield break;
+            }
+            screen = ClientScreen.Party;
+            yield break;
+        }
         yield return StartBoardSession();
     }
 
@@ -4386,12 +7105,96 @@ public sealed class CharacterCreationClient : MonoBehaviour
                     SetError(response);
                     return;
                 }
+
                 var envelope = JsonUtility.FromJson<SessionEnvelopeDto>(response);
+                RestoreJourneyView();
                 activeTheme = envelope.theme;
                 tacticalProjection?.Render(envelope);
                 immersiveProjection?.Render(envelope);
                 screen = ClientScreen.Board;
             });
+    }
+
+    private IEnumerator StartJourneySession()
+    {
+        if (selectedAdventure == null || assembledParty == null)
+        {
+            SetError("Choose a journey and assemble its party first.");
+            yield break;
+        }
+        string path = "/api/rulesets/" + Uri.EscapeDataString(selectedRuleset.id) +
+            "/adventures/" + Uri.EscapeDataString(selectedAdventure.id) + "/start";
+        yield return SendRequest("POST", path,
+            JsonUtility.ToJson(new AdventurePartyRequestDto { character_id = characterId }),
+            (status, response) => ApplyJourneyResponse(status, response));
+    }
+
+    private void ApplyJourneyResponse(long status, string response)
+    {
+        if (!IsSuccess(status))
+        {
+            SetError(response);
+            return;
+        }
+        SessionEnvelopeDto envelope = JsonUtility.FromJson<SessionEnvelopeDto>(response);
+        if (envelope == null || envelope.snapshot == null || envelope.snapshot.entities == null ||
+            envelope.snapshot.entities.Length == 0 || envelope.snapshot.tilemap == null)
+        {
+            SetError("The service returned an invalid journey session.");
+            return;
+        }
+        journeyEnvelope = envelope;
+        activeTheme = envelope.theme;
+        tacticalProjection?.Render(envelope);
+        immersiveProjection?.Render(envelope);
+        ConfigureJourneyView();
+        screen = ClientScreen.Board;
+    }
+
+    private void ConfigureJourneyView()
+    {
+        if (tacticalProjection != null) tacticalProjection.gameObject.SetActive(!immersiveJourneyView);
+        if (immersiveProjection != null) immersiveProjection.gameObject.SetActive(immersiveJourneyView);
+        if (Camera.main == null || journeyEnvelope == null) return;
+        PositionDto position = journeyEnvelope.snapshot.entities[0].position;
+        if (position == null) return;
+        Camera camera = Camera.main;
+        if (!savedJourneyCamera)
+        {
+            previousCameraPosition = camera.transform.position;
+            previousCameraRotation = camera.transform.rotation;
+            previousCameraOrthographic = camera.orthographic;
+            previousCameraSize = camera.orthographicSize;
+            savedJourneyCamera = true;
+        }
+        camera.orthographic = !immersiveJourneyView;
+        camera.orthographicSize = 9f;
+        camera.transform.position = immersiveJourneyView
+            ? new Vector3(position.x, 10f, position.y - 8f)
+            : new Vector3(position.x, 18f, position.y);
+        camera.transform.rotation = immersiveJourneyView
+            ? Quaternion.Euler(50f, 0f, 0f) : Quaternion.Euler(90f, 0f, 0f);
+    }
+
+    private void RestoreJourneyView()
+    {
+        journeyEnvelope = null;
+        if (tacticalProjection != null) tacticalProjection.gameObject.SetActive(true);
+        if (immersiveProjection != null) immersiveProjection.gameObject.SetActive(true);
+        if (savedJourneyCamera && Camera.main != null)
+        {
+            Camera.main.transform.position = previousCameraPosition;
+            Camera.main.transform.rotation = previousCameraRotation;
+            Camera.main.orthographic = previousCameraOrthographic;
+            Camera.main.orthographicSize = previousCameraSize;
+        }
+        savedJourneyCamera = false;
+    }
+
+    private IEnumerator JourneyAction(string action, string body)
+    {
+        string path = "/api/journey-sessions/" + Uri.EscapeDataString(journeyEnvelope.snapshot.session_id) + "/" + action;
+        yield return SendRequest("POST", path, body, (status, response) => ApplyJourneyResponse(status, response));
     }
 
     private IEnumerator ChooseStartingWealth(string method)
@@ -4474,10 +7277,47 @@ public sealed class CharacterCreationClient : MonoBehaviour
         }
         GUILayout.Label("Local solo session");
         GUILayout.Label("Character: " + characterName);
+        if (journeyEnvelope != null && journeyEnvelope.snapshot != null)
+        {
+            SessionSnapshotDto snapshot = journeyEnvelope.snapshot;
+            PositionDto position = snapshot.entities[0].position;
+            GUILayout.Label("Location: " + snapshot.location_id + "  Tile: " + position.x + ", " + position.y);
+            if (GUILayout.Button(immersiveJourneyView ? "Switch to tactical view" : "Switch to immersive view"))
+            {
+                immersiveJourneyView = !immersiveJourneyView;
+                ConfigureJourneyView();
+            }
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("North")) MoveJourney(0, -1, position);
+            if (GUILayout.Button("South")) MoveJourney(0, 1, position);
+            if (GUILayout.Button("West")) MoveJourney(-1, 0, position);
+            if (GUILayout.Button("East")) MoveJourney(1, 0, position);
+            GUILayout.EndHorizontal();
+            MapLinkDto[] links = snapshot.transitions ?? new MapLinkDto[0];
+            for (int i = 0; i < links.Length; i++)
+            {
+                MapLinkDto link = links[i];
+                if (link != null && link.source != null &&
+                    link.source.x == position.x && link.source.y == position.y &&
+                    GUILayout.Button("Travel to " + link.destination_location))
+                {
+                    StartCoroutine(JourneyAction("transition",
+                        JsonUtility.ToJson(new JourneyTransitionRequestDto { index = i })));
+                }
+            }
+        }
         if (GUILayout.Button("Back to rulesets"))
         {
+            RestoreJourneyView();
             screen = ClientScreen.Rulesets;
         }
+    }
+
+    private void MoveJourney(int dx, int dy, PositionDto position)
+    {
+        StartCoroutine(JourneyAction("move", JsonUtility.ToJson(new JourneyMoveRequestDto {
+            position = new MapPointDto { x = position.x + dx, y = position.y + dy }
+        })));
     }
 
     private IEnumerator SendRequest(
@@ -4901,6 +7741,213 @@ public sealed class CharacterCreationClient : MonoBehaviour
         {
             GUI.skin = defaultSkin;
         }
+    }
+
+    private void EnsureAssetTurntablePreview()
+    {
+        if (assetTurntablePreview == null)
+        {
+            var previewObj = new GameObject("AssetTurntablePreview");
+            assetTurntablePreview = previewObj.AddComponent<AssetTurntablePreview>();
+            assetTurntablePreview.Initialize();
+        }
+    }
+
+    private void OpenAssetPreviewModal(int proposalIndex)
+    {
+        var proposals = reviewAdventure?.asset_generation?.proposals;
+        if (proposals == null || proposals.Length == 0)
+        {
+            return;
+        }
+        currentAssetProposalIndex = Mathf.Clamp(proposalIndex, 0, proposals.Length - 1);
+        EnsureAssetTurntablePreview();
+        var proposal = proposals[currentAssetProposalIndex];
+        if (proposal != null && proposal.mesh != null)
+        {
+            assetTurntablePreview.DisplayMesh(proposal.mesh, proposal.name);
+        }
+        assetPreviewModalOpen = true;
+    }
+
+    private void CloseAssetPreviewModal()
+    {
+        assetPreviewModalOpen = false;
+        if (assetTurntablePreview != null)
+        {
+            assetTurntablePreview.Cleanup();
+            Destroy(assetTurntablePreview.gameObject);
+            assetTurntablePreview = null;
+        }
+    }
+
+    private void DrawAssetProposalPreviewOverlay()
+    {
+        var screenRect = new Rect(0f, 0f, Screen.width, Screen.height);
+        Color previousColor = GUI.color;
+        GUI.color = new Color(0.035f, 0.03f, 0.04f, 0.97f);
+        GUI.DrawTexture(screenRect, Texture2D.whiteTexture);
+        GUI.color = previousColor;
+        GUI.Box(screenRect, GUIContent.none, CreationUiStyles.Frame);
+
+        float margin = Screen.width < UiLayout.SmMax ? 8f : 16f;
+        float contentWidth = Mathf.Max(0f, Screen.width - 2f * margin);
+        float contentHeight = Mathf.Max(0f, Screen.height - 2f * margin);
+
+        GUILayout.BeginArea(new Rect(margin, margin, contentWidth, contentHeight));
+        GUILayout.BeginVertical(GUI.skin.box);
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Asset proposal preview", CreationUiStyles.Title);
+        GUILayout.FlexibleSpace();
+        if (CreationUiStyles.TertiaryButton("Close preview"))
+        {
+            CloseAssetPreviewModal();
+            GUILayout.EndHorizontal();
+            GUILayout.EndVertical();
+            GUILayout.EndArea();
+            return;
+        }
+        GUILayout.EndHorizontal();
+
+        var proposals = reviewAdventure?.asset_generation?.proposals;
+        if (proposals == null || proposals.Length == 0)
+        {
+            GUILayout.Label("No asset proposals are available to preview.", CreationUiStyles.Caption);
+            if (CreationUiStyles.SecondaryButton("Close"))
+            {
+                CloseAssetPreviewModal();
+            }
+            GUILayout.EndVertical();
+            GUILayout.EndArea();
+            return;
+        }
+
+        currentAssetProposalIndex = Mathf.Clamp(currentAssetProposalIndex, 0, proposals.Length - 1);
+        SceneAssetProposalDto proposal = proposals[currentAssetProposalIndex];
+
+        GUILayout.BeginHorizontal();
+        if (CreationUiStyles.SecondaryButton("< Previous"))
+        {
+            currentAssetProposalIndex = (currentAssetProposalIndex - 1 + proposals.Length) % proposals.Length;
+            EnsureAssetTurntablePreview();
+            assetTurntablePreview.DisplayMesh(proposals[currentAssetProposalIndex].mesh, proposals[currentAssetProposalIndex].name);
+        }
+        GUILayout.Label("Proposal " + (currentAssetProposalIndex + 1) + " of " + proposals.Length + ": " + (proposal.name ?? proposal.component_id), CreationUiStyles.Section);
+        if (CreationUiStyles.SecondaryButton("Next >"))
+        {
+            currentAssetProposalIndex = (currentAssetProposalIndex + 1) % proposals.Length;
+            EnsureAssetTurntablePreview();
+            assetTurntablePreview.DisplayMesh(proposals[currentAssetProposalIndex].mesh, proposals[currentAssetProposalIndex].name);
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.Space(8f);
+
+        bool horizontalLayout = Screen.width >= UiLayout.SmMax;
+        if (horizontalLayout)
+        {
+            GUILayout.BeginHorizontal(GUILayout.ExpandHeight(true));
+        }
+
+        float previewWidth = horizontalLayout ? Mathf.Clamp(contentWidth * 0.55f, 260f, 500f) : contentWidth;
+        float previewHeight = horizontalLayout ? Mathf.Max(240f, contentHeight - 160f) : Mathf.Clamp(contentHeight * 0.45f, 180f, 320f);
+
+        GUILayout.BeginVertical(GUI.skin.box, GUILayout.Width(previewWidth), GUILayout.Height(previewHeight));
+        EnsureAssetTurntablePreview();
+        if (assetTurntablePreview != null && assetTurntablePreview.PreviewTexture != null)
+        {
+            Rect previewRect = GUILayoutUtility.GetRect(previewWidth - 16f, previewHeight - 32f);
+            GUI.DrawTexture(previewRect, assetTurntablePreview.PreviewTexture, ScaleMode.ScaleToFit);
+
+            int controlId = GUIUtility.GetControlID(FocusType.Passive);
+            Event evt = Event.current;
+            if (evt.type == EventType.MouseDown && previewRect.Contains(evt.mousePosition))
+            {
+                GUIUtility.hotControl = controlId;
+                evt.Use();
+            }
+            else if (evt.type == EventType.MouseDrag && GUIUtility.hotControl == controlId)
+            {
+                assetTurntablePreview.OnDrag(evt.delta);
+                evt.Use();
+            }
+            else if (evt.type == EventType.MouseUp && GUIUtility.hotControl == controlId)
+            {
+                GUIUtility.hotControl = 0;
+                evt.Use();
+            }
+            else if (evt.type == EventType.ScrollWheel && previewRect.Contains(evt.mousePosition))
+            {
+                assetTurntablePreview.OnZoom(evt.delta.y);
+                evt.Use();
+            }
+            GUILayout.Label("Drag to rotate, scroll to zoom", CreationUiStyles.Caption);
+        }
+        else
+        {
+            GUILayout.Label("3D preview unavailable", CreationUiStyles.Caption);
+        }
+        GUILayout.EndVertical();
+
+        if (horizontalLayout)
+        {
+            GUILayout.Space(12f);
+        }
+
+        GUILayout.BeginVertical(GUI.skin.box, GUILayout.ExpandWidth(true));
+        GUILayout.Label("Component: " + (proposal.name ?? proposal.component_id), CreationUiStyles.Section);
+        GUILayout.Label("Status: " + proposal.status, CreationUiStyles.Caption);
+        if (!string.IsNullOrEmpty(proposal.asset_id))
+        {
+            GUILayout.Label("Asset ID: " + proposal.asset_id, CreationUiStyles.Caption);
+        }
+        if (!string.IsNullOrEmpty(proposal.type))
+        {
+            GUILayout.Label("Type: " + proposal.type, CreationUiStyles.Caption);
+        }
+        if (!string.IsNullOrEmpty(proposal.material))
+        {
+            GUILayout.Label("Material: " + proposal.material, CreationUiStyles.Caption);
+        }
+        if (!string.IsNullOrEmpty(proposal.style))
+        {
+            GUILayout.Label("Style: " + proposal.style, CreationUiStyles.Caption);
+        }
+        if (!string.IsNullOrEmpty(proposal.provider) || !string.IsNullOrEmpty(proposal.model))
+        {
+            GUILayout.Label("Provenance: " + FormatModelProvenance(proposal.provider, proposal.model), CreationUiStyles.Caption);
+        }
+
+        GUILayout.FlexibleSpace();
+
+        if (proposal.status == "draft")
+        {
+            GUILayout.BeginHorizontal();
+            if (CreationUiStyles.PrimaryButton("Accept proposal"))
+            {
+                StartCoroutine(ReviewSceneAssetProposal(proposal.proposal_id, "accept"));
+            }
+            if (CreationUiStyles.SecondaryButton("Reject proposal"))
+            {
+                StartCoroutine(ReviewSceneAssetProposal(proposal.proposal_id, "reject"));
+            }
+            GUILayout.EndHorizontal();
+        }
+        else
+        {
+            GUILayout.Label("Decision: " + proposal.status, CreationUiStyles.Status);
+        }
+
+        GUILayout.EndVertical();
+
+        if (horizontalLayout)
+        {
+            GUILayout.EndHorizontal();
+        }
+
+        GUILayout.EndVertical();
+        GUILayout.EndArea();
     }
 
     private static GUIStyle ErrorStyle()

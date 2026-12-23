@@ -180,6 +180,12 @@ class CreationWorkflow:
                 isinstance(item, str) for item in values
             ):
                 raise ValueError(f"{field_id} must reference package definitions")
+            max_selections = field_data.get("max_selections")
+            if max_selections is not None and len(values) > max_selections:
+                raise ValueError(
+                    f"{field_data['label']} allows at most "
+                    f"{max_selections} selection(s)"
+                )
             for definition_id in values:
                 definition = self.definitions.get(definition_id)
                 if (
@@ -999,6 +1005,18 @@ class CreationWorkflow:
                             self._field_issue(
                                 field_data,
                                 f"{field_data['label']} allows only one selection",
+                            )
+                        )
+                    max_selections = field_data.get("max_selections")
+                    if (
+                        max_selections is not None
+                        and len(choices) > max_selections
+                    ):
+                        issues.append(
+                            self._field_issue(
+                                field_data,
+                                f"{field_data['label']} allows at most "
+                                f"{max_selections} selection(s)",
                             )
                         )
                     for definition_id in choices:

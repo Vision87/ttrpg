@@ -165,3 +165,39 @@ def test_store_rejects_unsafe_record_identifiers() -> None:
             assert "Record id" in str(error)
         else:
             raise AssertionError("expected unsafe record id error")
+
+
+def test_store_deletes_only_validated_draft_records() -> None:
+    package = json.loads(Path("content/dnd35-core/package.json").read_text())
+    versions = {package["id"]: package["version"]}
+    flow = CreationWorkflow(
+        "draft-delete",
+        "Arannis",
+        package["id"],
+        package["definitions"],
+        creation_flow=package["creation_flow"],
+        package_versions=versions,
+    )
+    character = Character(
+        "character-final",
+        "Arannis",
+        versions,
+        {"strength": 16},
+    )
+    with TemporaryDirectory() as directory:
+        store = CharacterStore(Path(directory))
+        store.save_draft(flow)
+        store.save_character(character)
+
+        store.delete_draft_record("draft-delete")
+
+        assert store.list_drafts() == []
+        assert store.load_character_record("character-final")["id"] == (
+            "character-final"
+        )
+        try:
+            store.delete_draft_record("../outside")
+        except ValueError as error:
+            assert "Record id" in str(error)
+        else:
+            raise AssertionError("expected unsafe draft id error")

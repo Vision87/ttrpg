@@ -83,6 +83,30 @@ def test_package_creation_flow_and_theme_validate() -> None:
     validate_ruleset_package(_package())
 
 
+def test_creation_flow_validates_choice_selection_limit() -> None:
+    package = _package()
+    field = {
+        "id": "choices",
+        "label": "Choices",
+        "type": "choice",
+        "category": "race",
+        "definition_type": "race",
+        "multiple": True,
+    }
+    package["creation_flow"]["steps"][0]["fields"].append(field)
+    field["multiple"] = True
+    field["max_selections"] = 2
+    validate_ruleset_package(package)
+
+    field["max_selections"] = 0
+    try:
+        validate_ruleset_package(package)
+    except DefinitionValidationError as error:
+        assert "max_selections must be a positive integer" in str(error)
+    else:
+        raise AssertionError("expected invalid selection limit error")
+
+
 def test_creation_flow_rejects_unsupported_field_type() -> None:
     package = _package()
     package["creation_flow"]["steps"][0]["fields"][0]["type"] = "script"

@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import shutil
 import struct
 import threading
 import time
@@ -829,6 +830,11 @@ class GeneratedPortraitStorage:
         for path in directory.glob(f"{candidate_id}.*"):
             if path.is_file() and not path.is_symlink():
                 path.unlink()
+
+    def delete_candidates(self, draft_id: str) -> None:
+        directory = self._area_directory(draft_id, "candidates")
+        if directory.exists():
+            shutil.rmtree(directory)
 
     def read_applied(
         self,

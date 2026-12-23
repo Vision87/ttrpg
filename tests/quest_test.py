@@ -2,6 +2,7 @@
 
 from quest.parser import parse_quest_text
 from quest.synthesizer import synthesize_board
+import pytest
 
 SAMPLE_QUEST = """
 # Quest: The Cultist Catacombs
@@ -144,3 +145,54 @@ def test_interactive_hazard_and_trigger_synthesis() -> None:
     ]
     assert len(triggered) == 1
     assert triggered[0].kind == "trap"
+
+
+def _mapped_location() -> dict:
+    return {
+        "status": "accepted",
+        "source": {"width": 100, "height": 100},
+        "entry_anchor": {"x": 0, "y": 1},
+        "grid": {
+            "width": 3, "height": 2, "bounds": [10, 10, 90, 90],
+            "confidence": 0.8,
+            "cells": [
+                {"x": x, "y": y, "kind": kind, "confidence": 0.8}
+                for y, row in enumerate((("wall", "door", "obstacle"), ("floor", "water", "void")))
+                for x, kind in enumerate(row)
+            ],
+        },
+    }
+
+
+def test_accepted_location_uses_map_geometry_instead_of_rooms() -> None:
+    board = synthesize_board(parse_quest_text(SAMPLE_QUEST), location=_mapped_location())
+    assert (board.width, board.height, len(board.tiles)) == (3, 2, 6)
+    assert board.get_tile(0, 0).blocks_vision and not board.get_tile(0, 0).walkable
+    assert board.get_tile(1, 0).terrain == "door" and board.get_tile(1, 0).walkable
+    assert board.get_tile(2, 0).terrain == "obstacle" and not board.get_tile(2, 0).walkable
+    assert board.get_tile(1, 1).terrain == "water" and not board.get_tile(1, 1).walkable
+    assert board.get_tile(2, 1).terrain == "void" and not board.get_tile(2, 1).walkable
+    assert board.entry_anchors == [{"x": 0, "y": 1}]
+    assert board.fallback_reason is None
+
+
+@pytest.mark.parametrize("reason", ["pending", "invalid"])
+def test_unaccepted_or_invalid_map_uses_complete_narrative_fallback(reason) -> None:
+    manifest = parse_quest_text(SAMPLE_QUEST)
+    location = _mapped_location()
+    if reason == "pending":
+        location["status"] = "pending_review"
+    else:
+        location["grid"]["cells"].pop()
+    board = synthesize_board(manifest, location=location)
+    baseline = synthesize_board(manifest)
+    assert board.tiles == baseline.tiles
+    assert (board.width, board.height) == (baseline.width, baseline.height)
+    assert board.fallback_reason
+
+
+def test_accepted_map_rejects_nonwalkable_entry_anchor() -> None:
+    location = _mapped_location()
+    location["entry_anchor"] = {"x": 0, "y": 0}
+    with pytest.raises(ValueError, match="walkable"):
+        synthesize_board(parse_quest_text(SAMPLE_QUEST), location=location)

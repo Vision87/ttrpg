@@ -26,3 +26,11 @@ This notice records the package's declaration; it does not independently verify 
 ## Unity package dependencies
 
 `UnityClient/Packages/manifest.json` declares Unity package dependencies. Each package remains subject to its own publisher's terms; the root MIT license does not relicense those dependencies. Consult the license notices distributed with the corresponding Unity packages.
+
+## PDF rendering dependencies
+
+`requirements.txt` declares pypdfium2 and Pillow for PDF page rendering. pypdfium2 includes PDFium and associated components under BSD-3-Clause, Apache-2.0, and other dependency licenses; Pillow is distributed under the MIT-CMU license. Consult the notices included in the installed distributions for the applicable terms.
+
+## Local OCR
+
+Tesseract is installed separately and is distributed under the Apache License 2.0. Language data is also installed separately; consult the notices supplied with the chosen data files.

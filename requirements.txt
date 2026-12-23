@@ -1,0 +1,5 @@
+# Adventure PDF text extraction
+pypdf>=5.0
+# PDF page rendering and map image processing
+pypdfium2>=4.30,<6
+Pillow>=10

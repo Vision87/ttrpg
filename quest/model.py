@@ -58,6 +58,16 @@ class IntermediateSceneManifest:
     title: str
     system_hint: str = "dnd35"
     description: str = ""
+    required_level: int | None = None
+    recommended_level_min: int | None = None
+    recommended_level_max: int | None = None
+    party_size: int | None = None
+    party_size_max: int | None = None
+    main_quests: list[str] = field(default_factory=list)
+    side_quests: list[str] = field(default_factory=list)
+    npcs: list[dict[str, str]] = field(default_factory=list)
+    shop_tier: str | None = None
+    shop_inventory: list[dict[str, Any]] = field(default_factory=list)
     rooms: list[SceneRoom] = field(default_factory=list)
     entities: list[SceneEntity] = field(default_factory=list)
     triggers: list[SceneTrigger] = field(default_factory=list)
@@ -69,6 +79,16 @@ class IntermediateSceneManifest:
             "title": self.title,
             "system_hint": self.system_hint,
             "description": self.description,
+            "required_level": self.required_level,
+            "recommended_level_min": self.recommended_level_min,
+            "recommended_level_max": self.recommended_level_max,
+            "party_size": self.party_size,
+            "party_size_max": self.party_size_max,
+            "main_quests": list(self.main_quests),
+            "side_quests": list(self.side_quests),
+            "npcs": [dict(npc) for npc in self.npcs],
+            "shop_tier": self.shop_tier,
+            "shop_inventory": [dict(item) for item in self.shop_inventory],
             "rooms": [
                 {
                     "room_id": r.room_id,
@@ -119,6 +139,7 @@ class SynthesizedBoard:
     triggers: dict[str, SceneTrigger] = field(default_factory=dict)
     entry_anchors: list[dict[str, int]] = field(default_factory=list)
     light_zones: dict[str, str] = field(default_factory=dict)
+    fallback_reason: str | None = None
 
     def get_tile(self, x: int, y: int) -> Tile | None:
         return self.tiles.get(f"{x},{y}")

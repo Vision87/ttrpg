@@ -66,6 +66,15 @@ class CharacterStore:
     def load_draft_record(self, draft_id: str) -> dict[str, Any]:
         return self._read_named_record("drafts", draft_id)
 
+    def delete_draft_record(self, draft_id: str) -> None:
+        safe_id = self._validate_record_id(draft_id)
+        record_path = self.path / "drafts" / f"{safe_id}.json"
+        resolved_path = record_path.resolve(strict=True)
+        if not resolved_path.is_relative_to(self.path.resolve()):
+            raise ValueError("Draft record path escapes the storage directory")
+        self._read_named_record("drafts", safe_id)
+        record_path.unlink()
+
     def list_drafts(self) -> list[dict[str, Any]]:
         directory = self.path / "drafts"
         if not directory.exists():

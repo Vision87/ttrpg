@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from character.workflow import CreationWorkflow
 from character.presentation import PresentationProfile
 from character.equipment import Equipment, EquipmentState
@@ -251,6 +253,24 @@ def test_creation_workflow_uses_package_flow_for_initial_and_new_rulesets() -> N
     assert custom_workflow.builder.character.package_versions == {
         "custom-rpg": "3.2.1"
     }
+
+
+def test_creation_workflow_rejects_more_feats_than_package_limit() -> None:
+    package = json.loads(
+        (Path("content") / "dnd35-core" / "package.json").read_text()
+    )
+    workflow = CreationWorkflow(
+        character_id="feat-limit",
+        name="Test",
+        ruleset_id="dnd35-core",
+        ruleset_definitions=package["definitions"],
+        creation_flow=package["creation_flow"],
+        package_versions={"dnd35-core": package["version"]},
+    )
+
+    workflow.set_field("feats", ["feat.power-attack"])
+    with pytest.raises(ValueError, match="allows at most 1 selection"):
+        workflow.set_field("feats", ["feat.power-attack", "feat.cleave"])
 
 
 def test_package_fields_update_validate_and_finalize_character() -> None:

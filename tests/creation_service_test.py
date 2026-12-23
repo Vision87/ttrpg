@@ -1,8 +1,385 @@
+import base64
+import json
+import threading
+import time
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from clients.creation_service import CharacterCreationApplication
+import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from campaign.party import templates_from_package
+from clients.creation_service import (
+    CharacterCreationApplication,
+    StaleRegenerationError,
+    _assert_regeneration_revisions,
+    _regeneration_job,
+    _regeneration_request,
+    _replace_regeneration_draft,
+    _regeneration_target,
+)
+
+
+def test_regeneration_contracts_normalize_targeted_and_bulk_requests() -> None:
+    targeted = _regeneration_request({
+        "target_kind": "asset",
+        "target_id": "component-1",
+        "source_revision": "source-1",
+        "dependency_revisions": {"blueprint": "blueprint-1"},
+    })
+    assert targeted == {
+        "target_kind": "asset",
+        "target_id": "component-1",
+        "source_revision": "source-1",
+        "dependency_revisions": {"blueprint": "blueprint-1"},
+        "all_drafts": False,
+    }
+
+    bulk = _regeneration_job(
+        "job-1",
+        {
+            "target_kind": "stage",
+            "source_revision": "source-1",
+            "all_drafts": True,
+        },
+        status="running",
+    )
+    assert bulk["status"] == "running"
+    assert bulk["all_drafts"] is True
+    assert bulk["targets"] == []
+
+    target = _regeneration_target(
+        "scene",
+        "location-1",
+        source_revision="source-1",
+        result_revision="result-1",
+    )
+    assert target["status"] == "pending"
+    assert target["result_revision"] == "result-1"
+
+
+@pytest.mark.parametrize(
+    "payload, message",
+    [
+        ({}, "target_kind"),
+        ({"target_kind": "unknown"}, "target_kind"),
+        ({"target_kind": "asset", "source_revision": "source"}, "target_id"),
+        ({
+            "target_kind": "asset",
+            "target_id": "component",
+            "source_revision": "",
+        }, "source_revision"),
+        ({
+            "target_kind": "asset",
+            "target_id": "component",
+            "source_revision": "source",
+            "dependency_revisions": {"blueprint": 1},
+        }, "dependency_revisions"),
+    ],
+)
+def test_regeneration_contracts_reject_invalid_requests(payload, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        _regeneration_request(payload)
+
+
+def test_regeneration_revisions_and_draft_replacement_protect_accepted_results() -> None:
+    request = {
+        "target_kind": "asset",
+        "target_id": "proposal-1",
+        "source_revision": "source-1",
+        "dependency_revisions": {"blueprint": "blueprint-1"},
+    }
+    _assert_regeneration_revisions(request, "source-1", {"blueprint": "blueprint-1"})
+    with pytest.raises(StaleRegenerationError, match="blueprint"):
+        _assert_regeneration_revisions(request, "source-1", {"blueprint": "blueprint-2"})
+
+    drafts = [{"proposal_id": "proposal-1", "status": "draft"}]
+    assert _replace_regeneration_draft(
+        drafts,
+        "proposal-1",
+        {"proposal_id": "proposal-1", "status": "draft", "revision": 2},
+        accepted_predicate=lambda draft: draft.get("status") == "accepted",
+    ) == "replaced"
+    assert drafts[0]["revision"] == 2
+
+    drafts = [{"proposal_id": "proposal-1", "status": "accepted"}]
+    assert _replace_regeneration_draft(
+        drafts,
+        "proposal-1",
+        {"proposal_id": "proposal-2", "status": "draft"},
+        accepted_predicate=lambda draft: draft.get("status") == "accepted",
+    ) == "appended"
+    assert drafts[0]["status"] == "accepted"
+    assert drafts[1]["regenerated_from_id"] == "proposal-1"
+
+
+def test_running_regeneration_job_is_retryable_after_restart(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "native", "text": "# Quest: Test", "error": ""}
+    ]):
+        _, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+        )
+    adventure = response["adventure"]
+    adventure["regeneration_jobs"] = {
+        "job-1": _regeneration_job(
+            "job-1",
+            {
+                "target_kind": "stage",
+                "target_id": "text_analysis",
+                "source_revision": adventure["source_revision"],
+            },
+            status="running",
+        )
+    }
+    app._write_adventure("dnd35-core", adventure)
+    restarted = _application(str(tmp_path))
+    recovered = restarted._find_adventure("dnd35-core", adventure["id"])
+    job = recovered["regeneration_jobs"]["job-1"]
+    assert job["status"] == "failed"
+    assert "interrupted" in job["error"]
+    assert job["finished_at"]
+
+
+def test_targeted_stage_regeneration_uses_background_job_polling(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: Test"},
+    )
+    assert status == 201
+    adventure = response["adventure"]
+    calls = []
+
+    def regenerate(ruleset_id, adventure_id, stage_name):
+        calls.append(stage_name)
+        return {"adventure": app._find_adventure(ruleset_id, adventure_id)}
+
+    with patch.object(app, "_retry_narrative_stage", side_effect=regenerate):
+        status, started = app.handle(
+            "POST",
+            f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs",
+            {
+                "target_kind": "stage",
+                "target_id": "narrative_metadata",
+                "source_revision": adventure["source_revision"],
+            },
+        )
+        assert status == 202
+        for _ in range(50):
+            status, job = app.handle(
+                "GET",
+                f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs/{started['job_id']}",
+            )
+            if job["status"] != "running":
+                break
+            time.sleep(0.01)
+
+    assert status == 200
+    assert job["status"] == "complete"
+    assert job["targets"][0]["status"] == "complete"
+    assert calls == ["narrative_metadata"]
+
+
+def test_failed_regeneration_keeps_previous_stage_result(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: Test"},
+    )
+    assert status == 201
+    adventure = response["adventure"]
+    stored = app._find_adventure("dnd35-core", adventure["id"])
+    stored["analysis_stages"]["narrative_metadata"].update(
+        status="complete",
+        result={"title": "Existing", "analysis_revision": "analysis-1"},
+    )
+    app._write_adventure("dnd35-core", stored)
+    with patch.object(
+        app,
+        "_retry_narrative_stage",
+        side_effect=ValueError("local model failed"),
+    ):
+        status, started = app.handle(
+            "POST",
+            f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs",
+            {
+                "target_kind": "stage",
+                "target_id": "narrative_metadata",
+                "source_revision": adventure["source_revision"],
+            },
+        )
+        assert status == 202
+        for _ in range(50):
+            _, job = app.handle(
+                "GET",
+                f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs/{started['job_id']}",
+            )
+            if job["status"] != "running":
+                break
+            time.sleep(0.01)
+
+    assert job["status"] == "failed"
+    assert job["targets"][0]["error"] == "local model failed"
+    current = app._find_adventure("dnd35-core", adventure["id"])
+    assert current["analysis_stages"]["narrative_metadata"]["result"] == {
+        "title": "Existing",
+        "analysis_revision": "analysis-1",
+    }
+
+
+def test_asset_regeneration_replaces_drafts_and_preserves_accepted_proposals(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: Test"},
+    )
+    assert status == 201
+    adventure = response["adventure"]
+    stored = app._find_adventure("dnd35-core", adventure["id"])
+    stored["analysis_stages"]["blueprint"].update(
+        status="complete",
+        result={"revision": "blueprint-1", "partial": False},
+    )
+    stored["asset_generation"] = {
+        "proposals": [
+            {
+                "proposal_id": "draft-1",
+                "asset_id": "generated.draft-1",
+                "revision": 1,
+                "component_id": "box",
+                "kind": "prop",
+                "description": "wooden box",
+                "blueprint_revision": "blueprint-1",
+                "status": "draft",
+            },
+            {
+                "proposal_id": "accepted-1",
+                "asset_id": "generated.accepted-1",
+                "revision": 1,
+                "component_id": "table",
+                "kind": "prop",
+                "description": "wooden table",
+                "blueprint_revision": "blueprint-1",
+                "status": "accepted",
+            },
+        ],
+    }
+    app._write_adventure("dnd35-core", stored)
+    parts = [{
+        "type": "box",
+        "position": [0, 0, 0],
+        "size": [1, 1, 1],
+        "rotation": [0, 0, 0],
+        "material": "#808080",
+    }]
+
+    class AssetModel:
+        def generate(self, components):
+            return SimpleNamespace(
+                output={"proposals": [{
+                    "component_id": components[0]["component_id"],
+                    "name": "Regenerated",
+                    "parts": parts,
+                }]},
+                provider="test",
+                model="asset-model",
+            )
+
+    app.asset_generator = AssetModel()
+    with patch.object(app, "_regenerate_asset_proposal", wraps=app._regenerate_asset_proposal):
+        status, started = app.handle(
+            "POST",
+            f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs",
+            {
+                "target_kind": "asset",
+                "target_id": "draft-1",
+                "source_revision": adventure["source_revision"],
+            },
+        )
+        assert status == 202
+        for _ in range(50):
+            _, job = app.handle(
+                "GET",
+                f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs/{started['job_id']}",
+            )
+            if job["status"] != "running":
+                break
+            time.sleep(0.01)
+
+    assert job["status"] == "complete"
+    proposals = app._find_adventure("dnd35-core", adventure["id"])["asset_generation"]["proposals"]
+    assert len(proposals) == 2
+    assert proposals[0]["proposal_id"] != "draft-1"
+    assert proposals[0]["status"] == "draft"
+
+
+def test_bulk_regeneration_runs_content_in_dependency_order(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: Test"},
+    )
+    assert status == 201
+    adventure = response["adventure"]
+    calls = []
+
+    def regenerate(ruleset_id, adventure_id, stage_name):
+        calls.append(stage_name)
+        current = app._find_adventure(ruleset_id, adventure_id)
+        current["analysis_stages"][stage_name].update(
+            status="complete", result={"analysis_revision": stage_name + "-revision"},
+        )
+        app._write_adventure(ruleset_id, current)
+        return {"adventure": current}
+
+    def regenerate_blueprint(ruleset_id, adventure_id):
+        calls.append("blueprint")
+        current = app._find_adventure(ruleset_id, adventure_id)
+        current["analysis_stages"]["blueprint"].update(
+            status="complete", result={"revision": "blueprint-1", "partial": False},
+        )
+        app._write_adventure(ruleset_id, current)
+        return {"adventure": current}
+
+    with (
+        patch.object(app, "_retry_narrative_stage", side_effect=regenerate),
+        patch.object(app, "_assemble_adventure_blueprint", side_effect=regenerate_blueprint),
+    ):
+        status, started = app.handle(
+            "POST",
+            f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs",
+            {
+                "target_kind": "stage",
+                "source_revision": adventure["source_revision"],
+                "all_drafts": True,
+            },
+        )
+        assert status == 202
+        for _ in range(100):
+            _, job = app.handle(
+                "GET",
+                f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/analysis/regeneration/jobs/{started['job_id']}",
+            )
+            if job["status"] != "running":
+                break
+            time.sleep(0.01)
+
+    assert job["status"] == "complete"
+    assert calls == [
+        "narrative_metadata",
+        "narrative_locations",
+        "narrative_entities",
+        "narrative_location_evidence",
+        "narrative_relationships",
+    ]
+    assert any(target["status"] == "skipped" for target in job["targets"])
 
 
 def _application(data_directory: str) -> CharacterCreationApplication:
@@ -10,6 +387,1030 @@ def _application(data_directory: str) -> CharacterCreationApplication:
         Path.cwd(),
         Path(data_directory),
     )
+
+
+def _pdf_with_text(text: str) -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {NameObject("/F1"): writer._add_object(font)}
+            )
+        }
+    )
+    escaped_lines = [
+        line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        for line in text.splitlines()
+    ]
+    stream = DecodedStreamObject()
+    content = " T* ".join(f"({line}) Tj" for line in escaped_lines)
+    stream.set_data(f"BT /F1 12 Tf 14 TL 10 250 Td {content} ET".encode("ascii"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_pdf_upload_extracts_text_without_running_model_analysis_or_blueprint(
+    tmp_path,
+) -> None:
+    app = _application(str(tmp_path))
+    app.text_analysis = object()
+    pdf = _pdf_with_text("# Quest: Saved before analysis")
+
+    def reject_unrequested_stage(data):
+        records = app._list_adventures("dnd35-core")
+        assert len(records) == 1
+        path = tmp_path / "adventures" / "dnd35-core" / records[0]["id"] / "source.pdf"
+        assert path.read_bytes() == data == pdf
+        raise AssertionError("This stage must wait for an explicit user action")
+
+    with (
+        patch.object(app, "_analyze_adventure_images", side_effect=reject_unrequested_stage),
+        patch.object(app, "_assemble_adventure_blueprint", side_effect=reject_unrequested_stage),
+        patch("clients.creation_service.analyze_pdf_text") as analyze_text,
+    ):
+        status, _ = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(pdf).decode("ascii")},
+        )
+    assert status == 201
+    adventure = app._list_adventures("dnd35-core")[0]
+    stages = adventure["analysis_stages"]
+    assert stages["extraction"]["status"] == "complete"
+    assert stages["text_analysis"]["status"] == "pending"
+    assert stages["text_analysis"]["result"] is None
+    assert stages["image_analysis"]["status"] == "pending"
+    assert stages["blueprint"]["status"] == "pending"
+    assert stages["narrative_metadata"]["warnings"] == []
+    analyze_text.assert_not_called()
+    assert (tmp_path / "adventures" / "dnd35-core" / adventure["id"] / "source.txt").read_text()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_text_journey_can_generate_blueprint_without_pdf(tmp_path, legacy) -> None:
+    from quest.map_vision import MapVisionResult
+
+    class Model:
+        def analyze_text(self, text):
+            return MapVisionResult({"observations": [{
+                "kind": "room", "description": "Stone hall", "location": "Hall",
+                "quote": "stone hall", "certainty": "source_supported",
+            }]}, "qwen3:8b")
+
+        def generate_blueprint_layout(self, locations):
+            return MapVisionResult({
+                "width": 1, "height": 1,
+                "spaces": [{"location_id": locations[0]["id"], "x": 0, "y": 0}],
+                "connections": [],
+            }, "qwen3:8b")
+
+    app = _application(str(tmp_path))
+    app.text_analysis = Model()
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: My Journey\nA stone hall"},
+    )
+    assert status == 201
+    journey = response["adventure"]
+    assert journey["has_text_source"] is True
+    assert journey["analysis_stages"]["text_analysis"]["status"] == "pending"
+    if legacy:
+        del journey["analysis_stages"]
+        del journey["source_revision"]
+        del journey["has_text_source"]
+        app._write_adventure("dnd35-core", journey)
+    review_status, review = app.handle(
+        "GET", f"/api/rulesets/dnd35-core/adventures/{journey['id']}/review", None,
+    )
+    assert review_status == 200 and review["adventure"]["has_text_source"] is True
+    status, response = app.handle(
+        "POST", f"/api/rulesets/dnd35-core/adventures/{journey['id']}/analysis/text-blueprint", {},
+    )
+    assert status == 200
+    journey = response["adventure"]
+    assert journey["title"] == "My Journey"
+    stages = journey["analysis_stages"]
+    assert stages["text_analysis"]["status"] == "complete"
+    assert stages["image_analysis"]["status"] == "not_applicable"
+    blueprint = stages["blueprint"]["result"]
+    assert not blueprint["partial"]
+    assert blueprint["locations"][0]["components"][0]["evidence"][0]["page"] == 0
+    assert blueprint["layout"]["provenance"]["model"] == "qwen3:8b"
+    assert app._find_adventure("dnd35-core", journey["id"])["analysis_stages"] == stages
+    assert app.handle(
+        "POST", f"/api/rulesets/dnd35-core/adventures/{journey['id']}/analysis/image-analysis", {},
+    )[0] == 400
+
+
+def test_adventure_resources_compatibility_endpoint_returns_scene_catalog(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {
+        "text": "# Quest: Resources\nA stone hall",
+    })
+    assert status == 201
+    adventure_id = response["adventure"]["id"]
+
+    status, resources = app.handle(
+        "GET",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/resources",
+        None,
+    )
+
+    assert status == 200
+    assert isinstance(resources["resources"], list)
+
+
+def test_legacy_analysis_stages_migrate_without_fabricating_narrative_results(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    _, response = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {
+        "text": "# Quest: Legacy\nA stone hall",
+    })
+    adventure = response["adventure"]
+    legacy_stages = {
+        name: adventure["analysis_stages"][name]
+        for name in ("extraction", "text_analysis", "blueprint")
+    }
+    legacy_stages["text_analysis"]["result"] = {"chunks": [{"observations": []}]}
+    adventure["analysis_stages"] = legacy_stages
+    adventure.pop("analysis_stage_version", None)
+    app._write_adventure("dnd35-core", adventure)
+
+    migrated = app._find_adventure("dnd35-core", adventure["id"])
+    assert migrated["analysis_stage_version"] == 1
+    for name in (
+        "narrative_metadata", "narrative_locations", "narrative_entities",
+        "narrative_location_evidence", "narrative_relationships",
+    ):
+        assert migrated["analysis_stages"][name]["status"] == "unavailable"
+        assert "legacy journey" in migrated["analysis_stages"][name]["error"]
+    assert migrated["analysis_stages"]["text_analysis"]["result"] == {"chunks": [{"observations": []}]}
+
+
+def test_failed_narrative_stage_blocks_dependents_and_supports_targeted_retry(tmp_path) -> None:
+    from quest.map_vision import MapVisionResult
+
+    class Model:
+        model = "local-text"
+        fail_locations = True
+        calls = []
+
+        def analyze_metadata(self, text):
+            self.calls.append("metadata")
+            return MapVisionResult({"items": []}, self.model)
+
+        def analyze_locations(self, text):
+            self.calls.append("locations")
+            if self.fail_locations:
+                raise ValueError("location extraction failed")
+            return MapVisionResult({"locations": [{
+                "name": "Hall", "aliases": [], "evidence": {"quote": "hall", "source_page": 0},
+            }]}, self.model)
+
+        def analyze_entities(self, text):
+            self.calls.append("entities")
+            return MapVisionResult({"entities": []}, self.model)
+
+        def analyze_location_evidence(self, text):
+            self.calls.append("evidence")
+            return MapVisionResult({"observations": []}, self.model)
+
+        def analyze_relationships(self, locations):
+            self.calls.append("relationships")
+            return MapVisionResult({"relationships": [], "starting_location": None}, self.model)
+
+    model = Model()
+    app = CharacterCreationApplication(Path.cwd(), tmp_path, text_analysis=model)
+    _, response = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {
+        "text": "# Quest: Staged\nA hall",
+    })
+    adventure_id = response["adventure"]["id"]
+    _, response = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/text-blueprint",
+        {},
+    )
+    stages = response["adventure"]["analysis_stages"]
+    assert stages["narrative_metadata"]["status"] == "complete"
+    assert stages["narrative_locations"]["status"] == "failed"
+    assert stages["narrative_location_evidence"]["status"] == "pending"
+
+    status, blocked = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/narrative/"
+        "narrative_location_evidence/retry",
+        {},
+    )
+    assert status == 400
+    assert "narrative_locations (failed" in blocked["error"]["message"]
+
+    model.fail_locations = False
+    status, retried = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/narrative/"
+        "narrative_locations/retry",
+        {},
+    )
+    assert status == 200
+    assert retried["adventure"]["analysis_stages"]["narrative_locations"]["status"] == "complete"
+    assert model.calls == ["metadata", "locations", "locations"]
+
+
+def test_narrative_interactions_survive_persistence_and_review(tmp_path) -> None:
+    from quest.map_vision import MapVisionResult
+
+    class Model:
+        model = "local-text"
+
+        def analyze_metadata(self, text):
+            return MapVisionResult({"items": []}, self.model)
+
+        def analyze_locations(self, text):
+            return MapVisionResult({"locations": [{
+                "name": "Wide Room",
+                "aliases": [],
+                "evidence": {"quote": "wide room", "source_page": 0},
+            }]}, self.model)
+
+        def analyze_entities(self, text, *, locations=None):
+            assert locations and locations[0]["name"] == "Wide Room"
+            return MapVisionResult({"entities": [{
+                "name": "Merchant",
+                "kind": "NPC",
+                "location": "in front of the fireplace",
+                "role": "merchant",
+                "placement": "in front of the fireplace",
+                "interactions": [{
+                    "trigger": "interaction",
+                    "response": "Hello my friend!",
+                    "evidence": {
+                        "quote": 'he will say "Hello my friend!"',
+                        "source_page": 0,
+                    },
+                }],
+                "evidence": {
+                    "quote": "there's a man, he looks a merchant",
+                    "source_page": 0,
+                },
+            }]}, self.model)
+
+        def analyze_location_evidence(self, text):
+            return MapVisionResult({"observations": [{
+                "location": "Wide Room",
+                "kind": "furniture",
+                "description": "A lit fireplace",
+                "quantity": 1,
+                "placement": "other side of the room",
+                "evidence": {
+                    "quote": "There's a lit fireplace on the other side of the room",
+                    "source_page": 0,
+                },
+            }]}, self.model)
+
+        def analyze_relationships(self, locations):
+            return MapVisionResult({
+                "relationships": [],
+                "starting_location": {
+                    "location": "Wide Room",
+                    "evidence": {
+                        "quote": "entrance door where you came in",
+                        "source_page": 0,
+                    },
+                },
+            }, self.model)
+
+    app = CharacterCreationApplication(Path.cwd(), tmp_path, text_analysis=Model())
+    _, response = app.handle(
+        "POST",
+        "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "There's a wide room with a merchant in front of the fireplace."},
+    )
+    adventure_id = response["adventure"]["id"]
+
+    status, response = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/text-blueprint",
+        {},
+    )
+
+    assert status == 200
+    normalized = response["adventure"]["analysis_stages"]["text_analysis"]["result"]["normalized"]
+    entity = normalized["entities"][0]
+    assert entity["location_id"] == normalized["locations"][0]["id"]
+    assert entity["interactions"][0]["response"] == "Hello my friend!"
+
+    review_status, review = app.handle(
+        "GET",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/review",
+        None,
+    )
+    assert review_status == 200
+    review_entity = review["adventure"]["analysis_stages"]["text_analysis"]["result"]["normalized"]["entities"][0]
+    assert review_entity["interactions"][0]["trigger"] == "interaction"
+
+
+def test_image_analysis_enriches_existing_text_blueprint(tmp_path, monkeypatch) -> None:
+    from quest.map_vision import MapVisionResult
+
+    class TextModel:
+        layout_calls = 0
+
+        def generate_blueprint_layout(self, locations):
+            self.layout_calls += 1
+            return MapVisionResult({
+                "width": 1, "height": 1,
+                "spaces": [{"location_id": locations[0]["id"], "x": 0, "y": 0}],
+                "connections": [],
+            }, "qwen3:8b")
+
+    app = _application(str(tmp_path))
+    app.map_vision = object()
+    app.text_analysis = TextModel()
+    monkeypatch.setattr(app, "_analyze_pdf_maps", lambda data: ([], []))
+    monkeypatch.setattr("clients.creation_service.extract_pdf_pages", lambda data: [
+        {"page": 1, "method": "native", "text": "A stone wall", "error": ""}
+    ])
+    monkeypatch.setattr("clients.creation_service.analyze_pdf_text", lambda pages, model: [{
+        "page": 1, "provider": "ollama", "model": "qwen3:8b", "error": "",
+        "observations": [{
+            "kind": "wall", "description": "Stone wall", "location": "Hall",
+            "quote": "A stone wall", "quantity": 1, "placement": "west",
+            "certainty": "inferred",
+        }],
+    }])
+    monkeypatch.setattr("clients.creation_service.analyze_pdf_images", lambda data, model: [{
+        "page": 2, "provider": "ollama", "model": "qwen2.5vl:7b", "error": "",
+        "observations": [{
+            "kind": "wall", "description": "Stone wall", "location": "Hall",
+            "quantity": 2, "placement": "north", "certainty": "source_supported",
+        }],
+    }])
+    _, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+    )
+    adventure_id = response["adventure"]["id"]
+    stages = response["adventure"]["analysis_stages"]
+    assert stages["image_analysis"]["status"] == "pending"
+    assert stages["text_analysis"]["status"] == "pending"
+    assert stages["blueprint"]["status"] == "pending"
+    assert app.text_analysis.layout_calls == 0
+
+    status, response = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/text-blueprint",
+        {},
+    )
+    assert status == 200
+    assert response["adventure"]["analysis_stages"]["text_analysis"]["result"]["chunks"][0]["model"] == "qwen3:8b"
+    initial = response["adventure"]["analysis_stages"]["blueprint"]["result"]
+    assert initial["layout"]["provenance"]["model"] == "qwen3:8b"
+    assert initial["locations"][0]["components"][0]["evidence"][0]["stage"] == "text_analysis"
+
+    status, response = app.handle(
+        "POST",
+        f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/image-analysis",
+        {},
+    )
+    assert status == 200
+    enriched = response["adventure"]["analysis_stages"]["blueprint"]["result"]
+    component = enriched["locations"][0]["components"][0]
+    assert len(enriched["locations"][0]["components"]) == 1
+    assert (component["certainty"], component["quantity"], component["placement"]) == (
+        "source_supported", 2, "north",
+    )
+    assert [evidence["stage"] for evidence in component["evidence"]] == [
+        "text_analysis", "image_analysis",
+    ]
+    assert app.text_analysis.layout_calls == 2
+
+
+def test_text_blueprint_retains_valid_observations_when_some_quotes_are_invalid(tmp_path, monkeypatch) -> None:
+    from quest.map_vision import MapVisionResult
+
+    class Model:
+        def analyze_text(self, text):
+            return MapVisionResult({"observations": [
+                {"kind": "room", "description": "Stone hall", "location": "Hall",
+                 "quote": "stone hall"},
+                {"kind": "door", "description": "Door", "location": "Hall",
+                 "quote": "missing door"},
+            ]}, "qwen3:8b")
+
+    app = _application(str(tmp_path))
+    app.text_analysis = Model()
+    monkeypatch.setattr("clients.creation_service.extract_pdf_pages", lambda data: [
+        {"page": 1, "method": "native", "text": "A stone hall", "error": ""},
+    ])
+    _, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+    )
+    adventure_id = response["adventure"]["id"]
+    status, response = app.handle(
+        "POST", f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/text-blueprint", {},
+    )
+    stages = response["adventure"]["analysis_stages"]
+    assert status == 200
+    assert stages["text_analysis"]["status"] == "failed"
+    assert "unsupported source evidence" in stages["text_analysis"]["error"]
+    blueprint = stages["blueprint"]["result"]
+    assert blueprint["partial"] is True
+    assert [item["description"] for item in blueprint["locations"][0]["components"]] == ["Stone hall"]
+
+
+def test_evidence_review_validates_revisions_and_reassembles_persistently(tmp_path, monkeypatch) -> None:
+    from quest.map_vision import MapVisionError, MapVisionResult
+
+    class Model:
+        fail_conflicts = True
+
+        def identify_conflicts(self, components):
+            if self.fail_conflicts:
+                self.fail_conflicts = False
+                raise MapVisionError("Conflict analysis unavailable")
+            return MapVisionResult({"conflicts": []}, "qwen3:8b")
+
+        def analyze_text(self, text):
+            return MapVisionResult({"observations": [
+                {"kind": "room", "description": "Stone hall", "location": "Hall", "quote": "stone hall"},
+                {"kind": "door", "description": "Door", "location": "Hall", "quote": "missing door"},
+                {"kind": "table", "description": "Table", "location": "Hall", "quote": "missing table"},
+            ]}, "qwen3:8b")
+
+    app = _application(str(tmp_path))
+    app.text_analysis = Model()
+    monkeypatch.setattr("clients.creation_service.extract_pdf_pages", lambda data: [
+        {"page": 1, "method": "native", "text": "A stone hall with a door", "error": ""},
+    ])
+    _, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+    )
+    adventure_id = response["adventure"]["id"]
+    prefix = f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis"
+    _, response = app.handle("POST", prefix + "/text-blueprint", {})
+    adventure = response["adventure"]
+    result = adventure["analysis_stages"]["text_analysis"]["result"]
+    chunk = result["chunks"][0]
+    assert chunk["passage"] == "A stone hall with a door"
+    assert [item["reason"] for item in chunk["rejected_observations"]] == [
+        "Text observation quote must occur in the passage",
+        "Text observation quote must occur in the passage",
+    ]
+    review = {
+        "id": chunk["rejected_observations"][0]["id"],
+        "analysis_revision": result["analysis_revision"],
+        "source_revision": adventure["source_revision"],
+        "action": "correct",
+        "quote": "DOOR",
+    }
+    assert app.handle("POST", prefix + "/evidence-review", review)[0] == 400
+    review["quote"] = "door"
+    status, response = app.handle("POST", prefix + "/evidence-review", review)
+    assert status == 200
+    adventure = response["adventure"]
+    stage = adventure["analysis_stages"]["text_analysis"]
+    assert stage["status"] == "failed"
+    assert stage["result"]["chunks"][0]["observations"][-1]["source_page"] == 1
+    assert adventure["analysis_stages"]["blueprint"]["result"]["partial"]
+    review["id"] = chunk["rejected_observations"][1]["id"]
+    review["action"] = "discard"
+    del review["quote"]
+    assert app.handle("POST", prefix + "/evidence-review", review)[0] == 400
+    review["analysis_revision"] = stage["result"]["analysis_revision"]
+    status, response = app.handle("POST", prefix + "/evidence-review", review)
+    assert status == 200
+    adventure = response["adventure"]
+    assert adventure["analysis_stages"]["text_analysis"]["status"] == "complete"
+    assert "Conflict analysis unavailable" in adventure["analysis_stages"]["blueprint"]["error"]
+    assert adventure["analysis_stages"]["blueprint"]["result"]["partial"]
+    assert [component["description"] for component in adventure["analysis_stages"]["blueprint"]["result"]["locations"][0]["components"]] == [
+        "Stone hall", "Door",
+    ]
+    reloaded = _application(str(tmp_path))._find_adventure("dnd35-core", adventure_id)
+    assert reloaded["analysis_stages"]["text_analysis"] == adventure["analysis_stages"]["text_analysis"]
+    _, response = app.handle("POST", prefix + "/blueprint", {})
+    assert "Conflict analysis unavailable" not in response["adventure"]["analysis_stages"]["blueprint"]["result"]["errors"]
+    legacy = app._find_adventure("dnd35-core", adventure_id)
+    legacy_result = legacy["analysis_stages"]["text_analysis"]["result"]
+    del legacy_result["analysis_revision"]
+    legacy_result["chunks"][0].pop("rejected_observations")
+    app._write_adventure("dnd35-core", legacy)
+    assert app.handle("POST", prefix + "/evidence-review", review)[0] == 400
+    status, response = app.handle("POST", prefix + "/text-analysis", {})
+    assert status == 200
+    assert len(response["adventure"]["analysis_stages"]["text_analysis"]["result"]["chunks"][0]["rejected_observations"]) == 2
+
+
+def test_scanned_pdf_saved_before_text_extraction(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    output = BytesIO()
+    writer.write(output)
+    pdf = output.getvalue()
+
+    def extract(data):
+        record = app._list_adventures("dnd35-core")[0]
+        assert (tmp_path / "adventures" / "dnd35-core" / record["id"] / "source.pdf").read_bytes() == data
+        return [{"page": 1, "method": "ocr", "text": "", "error": "OCR unavailable"}]
+
+    with patch("clients.creation_service.extract_pdf_pages", side_effect=extract):
+        status, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(pdf).decode("ascii")},
+        )
+    assert status == 201
+    stage = response["adventure"]["analysis_stages"]["extraction"]
+    assert stage["status"] == "failed"
+    assert "OCR" in stage["error"]
+    assert stage["result"][0]["method"] == "ocr"
+    adventure_id = response["adventure"]["id"]
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "ocr", "text": "# Quest: Recovered", "error": ""}
+    ]):
+        status, response = app.handle(
+            "POST", f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/extraction", {}
+        )
+    assert status == 200
+    assert response["adventure"]["analysis_stages"]["extraction"]["status"] == "complete"
+    assert (tmp_path / "adventures" / "dnd35-core" / adventure_id / "source.txt").read_text() == "# Quest: Recovered"
+
+
+def test_partial_ocr_results_are_retained_and_marked_incomplete(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    pages = [
+        {"page": 1, "method": "native", "text": "# Quest: Native", "error": ""},
+        {"page": 2, "method": "ocr", "text": "", "error": "OCR unavailable"},
+    ]
+    with patch("clients.creation_service.extract_pdf_pages", return_value=pages):
+        status, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+        )
+    assert status == 201
+    adventure = response["adventure"]
+    stage = adventure["analysis_stages"]["extraction"]
+    assert stage["status"] == "failed"
+    assert stage["result"] == pages
+    assert "Page 2" in stage["error"]
+    status, text = app.handle("GET", f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/text")
+    assert status == 200
+    assert text == {"text": "# Quest: Native", "complete": False}
+
+
+def test_changed_extraction_marks_dependent_results_stale(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "native", "text": "# Quest: Original", "error": ""}
+    ]):
+        _, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+        )
+    adventure_id = response["adventure"]["id"]
+    app._run_adventure_stage("dnd35-core", adventure_id, "text_analysis", lambda data: {"saved": True})
+    app._run_adventure_stage("dnd35-core", adventure_id, "blueprint", lambda data: {"saved": True})
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "ocr", "text": "# Quest: Recovered", "error": ""}
+    ]):
+        status, response = app.handle(
+            "POST", f"/api/rulesets/dnd35-core/adventures/{adventure_id}/analysis/extraction", {}
+        )
+    assert status == 200
+    for name in ("text_analysis", "blueprint"):
+        stage = response["adventure"]["analysis_stages"][name]
+        assert stage["status"] == "pending"
+        assert stage["result"] == {"saved": True}
+        assert "retry required" in stage["error"]
+
+
+def test_running_asset_generation_is_retryable_after_restart(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "native", "text": "# Quest: Test", "error": ""}
+    ]):
+        _, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+        )
+    adventure = response["adventure"]
+    adventure["asset_generation"] = {"status": "running", "job_id": "interrupted", "proposals": []}
+    app._write_adventure("dnd35-core", adventure)
+    restarted = _application(str(tmp_path))
+    recovered = restarted._find_adventure("dnd35-core", adventure["id"])
+    assert recovered["asset_generation"]["status"] == "failed"
+    assert "interrupted" in recovered["asset_generation"]["error"]
+
+
+def test_running_scene_generation_is_retryable_after_restart(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    with patch("clients.creation_service.extract_pdf_pages", return_value=[
+        {"page": 1, "method": "native", "text": "# Quest: Test", "error": ""}
+    ]):
+        _, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+        )
+    adventure = response["adventure"]
+    adventure["scene_generation"] = {"status": "running", "job_id": "interrupted", "drafts": []}
+    app._write_adventure("dnd35-core", adventure)
+    restarted = _application(str(tmp_path))
+    recovered = restarted._find_adventure("dnd35-core", adventure["id"])
+    assert recovered["scene_generation"]["status"] == "failed"
+    assert "interrupted" in recovered["scene_generation"]["error"]
+
+
+def test_stage_results_survive_failure_retry_and_restart(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    status, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+    )
+    assert status == 201
+    adventure_id = response["adventure"]["id"]
+    app._run_adventure_stage("dnd35-core", adventure_id, "text_analysis", lambda data: {"text": "kept"})
+    with pytest.raises(ValueError, match="unavailable"):
+        app._run_adventure_stage(
+            "dnd35-core", adventure_id, "image_analysis",
+            lambda data: (_ for _ in ()).throw(ValueError("unavailable")),
+        )
+    app._run_adventure_stage("dnd35-core", adventure_id, "image_analysis", lambda data: {"maps": 1})
+    record = app._find_adventure("dnd35-core", adventure_id)
+    assert record["analysis_stages"]["text_analysis"]["result"] == {"text": "kept"}
+    assert record["analysis_stages"]["image_analysis"]["result"] == {"maps": 1}
+    record["analysis_stages"]["blueprint"]["status"] = "running"
+    app._write_adventure("dnd35-core", record)
+    restarted = _application(str(tmp_path))
+    stages = restarted._find_adventure("dnd35-core", adventure_id)["analysis_stages"]
+    assert stages["blueprint"]["status"] == "failed"
+    assert "interrupted" in stages["blueprint"]["error"]
+    assert stages["image_analysis"]["result"] == {"maps": 1}
+
+
+def test_stage_concurrency_and_review_changes_are_protected(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    _, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"pdf_base64": base64.b64encode(_pdf_with_text("# Quest: Test")).decode("ascii")},
+    )
+    adventure_id = response["adventure"]["id"]
+    started, release = threading.Event(), threading.Event()
+    errors = []
+
+    def worker(data):
+        started.set()
+        assert release.wait(5)
+        return {"result": True}
+
+    def run():
+        try:
+            app._run_adventure_stage("dnd35-core", adventure_id, "extraction", worker)
+        except ValueError as error:
+            errors.append(str(error))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert started.wait(5)
+        with pytest.raises(ValueError, match="already running"):
+            app._run_adventure_stage("dnd35-core", adventure_id, "image_analysis", worker)
+        assert app.handle("DELETE", f"/api/rulesets/dnd35-core/adventures/{adventure_id}")[0] == 400
+        record = app._find_adventure("dnd35-core", adventure_id)
+        record["starting_location"] = "narrative"
+        app._write_adventure("dnd35-core", record)
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert errors and "changed during analysis" in errors[0]
+    record = app._find_adventure("dnd35-core", adventure_id)
+    assert record["starting_location"] == "narrative"
+    assert record["analysis_stages"]["extraction"]["status"] == "failed"
+
+
+def test_legacy_pdf_is_retained_before_retry_analysis(tmp_path) -> None:
+    app = _application(str(tmp_path))
+    _, response = app.handle(
+        "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+        {"text": "# Quest: Legacy"},
+    )
+    adventure = response["adventure"]
+    adventure["map_analysis"] = {"warnings": [], "has_pdf_source": False}
+    app._write_adventure("dnd35-core", adventure)
+    pdf = _pdf_with_text("# Quest: Legacy")
+
+    def fail(data):
+        source = tmp_path / "adventures" / "dnd35-core" / adventure["id"] / "source.pdf"
+        assert source.read_bytes() == data
+        raise ValueError("unavailable")
+
+    with patch.object(app, "_analyze_pdf_maps", side_effect=fail):
+        status, _ = app.handle(
+            "POST", f'/api/rulesets/dnd35-core/adventures/{adventure["id"]}/analyze-maps',
+            {"pdf_base64": base64.b64encode(pdf).decode("ascii")},
+        )
+    assert status == 400
+    assert app._find_adventure("dnd35-core", adventure["id"])["map_analysis"]["has_pdf_source"]
+
+
+def test_ruleset_adventure_api_persists_and_scopes_text_adventures() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        status, dnd = app.handle(
+            "POST",
+            "/api/rulesets/dnd35-core/adventures/ingest",
+            {
+                "text": (
+                    "# Quest: The Village Watch\n"
+                    "Required Level: 3\n"
+                    "Party Size: 4\n"
+                    "A village outpost offers supplies."
+                )
+            },
+        )
+        assert status == 201
+        dnd_adventure = dnd["adventure"]
+
+        status, dark_heresy = app.handle(
+            "POST",
+            "/api/rulesets/dark-heresy-core/adventures/ingest",
+            {"text": "# Quest: The Ash Station\nRequired Level: 2"},
+        )
+        assert status == 201
+        dark_adventure = dark_heresy["adventure"]
+
+        status, dnd_list = app.handle(
+            "GET",
+            "/api/rulesets/dnd35-core/adventures",
+        )
+        assert status == 200
+        assert [item["id"] for item in dnd_list["adventures"]] == [
+            dnd_adventure["id"]
+        ]
+        assert dnd_adventure["ruleset_id"] == "dnd35-core"
+        assert dnd_adventure["required_level"] == 3
+        assert dnd_adventure["party_size"] == 4
+        assert dnd_adventure["shop_tier"] == "basic"
+        assert dnd_adventure["shop_inventory"]
+
+        status, dark_list = app.handle(
+            "GET",
+            "/api/rulesets/dark-heresy-core/adventures",
+        )
+        assert status == 200
+        assert [item["id"] for item in dark_list["adventures"]] == [
+            dark_adventure["id"]
+        ]
+
+
+def test_ruleset_adventure_api_ingests_base64_pdf() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        pdf_data = _pdf_with_text("# Quest: PDF Adventure")
+
+        status, response = app.handle(
+            "POST",
+            "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(pdf_data).decode("ascii")},
+        )
+
+        assert status == 201
+        assert response["adventure"]["title"] == "PDF Adventure"
+
+        status, error = app.handle(
+            "POST",
+            "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": "!!!!"},
+        )
+        assert status == 400
+        assert error["error"]["code"] == "invalid-request"
+
+
+def test_journey_presentation_and_complete_text_are_available_separately() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        route = "/api/rulesets/dnd35-core/adventures"
+        source = (
+            "# Quest: Vault\nSynopsis: A scout seeks a lost seal.\n"
+            "## Area 1\nA secret waits behind the door.\n"
+        )
+        status, response = app.handle("POST", route + "/ingest", {"text": source})
+        assert status == 201
+        adventure = response["adventure"]
+        assert adventure["presentation"] == "A scout seeks a lost seal."
+        assert "secret waits" not in adventure["presentation"]
+        app = _application(directory)
+        status, text = app.handle("GET", f"{route}/{adventure['id']}/text")
+        assert status == 200 and text == {"text": source, "complete": True}
+        assert app.handle(
+            "GET", f"/api/rulesets/dark-heresy-core/adventures/{adventure['id']}/text"
+        )[0] == 404
+        asset_directory = Path(directory) / "adventures" / "dnd35-core" / adventure["id"]
+        assert app.handle("DELETE", f"{route}/{adventure['id']}")[0] == 200
+        assert not asset_directory.exists()
+
+
+def test_existing_pdf_and_legacy_journey_text_fallback() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        route = "/api/rulesets/dnd35-core/adventures"
+        pdf = _pdf_with_text("# Quest: PDF\nA secret room lies beyond.")
+        _, response = app.handle("POST", route + "/ingest", {
+            "pdf_base64": base64.b64encode(pdf).decode("ascii"),
+        })
+        adventure = response["adventure"]
+        root = Path(directory) / "adventures" / "dnd35-core"
+        (root / adventure["id"] / "source.txt").unlink()
+        status, text = app.handle("GET", f"{route}/{adventure['id']}/text")
+        assert status == 200 and text["complete"] is True
+        assert "secret room" in text["text"]
+        record_path = root / f"{adventure['id']}.json"
+        adventure.pop("presentation")
+        adventure["map_analysis"]["has_pdf_source"] = False
+        record_path.write_text(json.dumps(adventure))
+        status, text = app.handle("GET", f"{route}/{adventure['id']}/text")
+        assert status == 200 and not text["complete"]
+        assert text["text"] == adventure["description"]
+        assert "presentation" in app.handle("GET", route)[1]["adventures"][0]
+
+
+def test_journey_preview_is_bounded_and_preserves_explicit_synopsis() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        source = "# Quest: Test\nIntroduction\n\n" + ("A long journey awaits. " * 100)
+        _, response = app.handle("POST", "/api/rulesets/dnd35-core/adventures/ingest", {"text": source})
+        preview = response["adventure"]["presentation"]
+        assert 0 < len(preview) <= 360
+        assert preview.endswith(".")
+        assert "Introduction" not in preview
+
+
+def test_pdf_metadata_ranges_persist_and_party_size_is_selectable() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        manifest, _, _ = app._resolve_ruleset("dnd35-core")
+        character = templates_from_package(manifest, ruleset_id="dnd35-core")[0].apply(
+            character_id="range-hero", name="Hero"
+        )
+        app.store.save_character(character)
+        pdf = _pdf_with_text(
+            "The Vault\nA short adventure for 2-4 characters of levels 3-5."
+        )
+        status, response = app.handle(
+            "POST", "/api/rulesets/dnd35-core/adventures/ingest",
+            {"pdf_base64": base64.b64encode(pdf).decode("ascii")},
+        )
+        assert status == 201
+        adventure = response["adventure"]
+        assert adventure["title"] == "The Vault"
+        assert adventure["required_level"] is None
+        assert (adventure["recommended_level_min"], adventure["recommended_level_max"]) == (3, 5)
+        assert (adventure["party_size"], adventure["party_size_max"]) == (2, 4)
+        status, listed = _application(directory).handle(
+            "GET", "/api/rulesets/dnd35-core/adventures"
+        )
+        assert status == 200
+        assert listed["adventures"][0]["recommended_level_max"] == 5
+        assert listed["adventures"][0]["party_size_max"] == 4
+        route = f"/api/rulesets/dnd35-core/adventures/{adventure['id']}/party"
+        status, party = app.handle(
+            "POST", route, {"character_id": character.character_id, "party_size": 3}
+        )
+        assert status == 200
+        assert party["party"]["party_size"] == 3
+        assert party["party"]["primary_level"] == 1
+        for invalid in [1, 5, True, None, "3"]:
+            status, _ = app.handle(
+                "POST", route, {"character_id": character.character_id, "party_size": invalid}
+            )
+            assert status == 400
+
+
+def test_adventure_party_api_reuses_the_primary_characters_campaign() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        manifest, _, _ = app._resolve_ruleset("dnd35-core")
+        templates = templates_from_package(
+            manifest,
+            ruleset_id="dnd35-core",
+        )
+        assert templates
+        character = templates[0].apply(
+            character_id="primary-character",
+            name="Primary Character",
+        )
+        app.store.save_character(character)
+
+        status, ingested = app.handle(
+            "POST",
+            "/api/rulesets/dnd35-core/adventures/ingest",
+            {"text": "# Quest: The First Journey\nRequired Level: 1\nParty Size: 2"},
+        )
+        assert status == 201
+        adventure_id = ingested["adventure"]["id"]
+        route = f"/api/rulesets/dnd35-core/adventures/{adventure_id}/party"
+        status, first = app.handle(
+            "POST",
+            route,
+            {"character_id": character.character_id},
+        )
+        assert status == 200
+        assert first["party"]["primary_character_id"] == character.character_id
+        assert first["party"]["party_size"] == 2
+        assert first["party"]["npcs"][0]["player_controlled"] is False
+
+        status, repeated = app.handle(
+            "POST",
+            route,
+            {"character_id": character.character_id},
+        )
+        assert status == 200
+        assert repeated["party"]["campaign_id"] == first["party"]["campaign_id"]
+        assert repeated["party"]["npcs"][0]["id"] == first["party"]["npcs"][0]["id"]
+
+
+def test_delete_draft_does_not_require_its_package_version() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        status, created = app.handle(
+            "POST",
+            "/api/drafts",
+            {"ruleset_id": "dnd35-core", "name": "Unavailable package"},
+        )
+        assert status == 201
+        draft_id = created["draft"]["id"]
+        record_path = Path(directory) / "drafts" / f"{draft_id}.json"
+        record = json.loads(record_path.read_text())
+        record["package_versions"]["dnd35-core"] = "missing-version"
+        record_path.write_text(json.dumps(record))
+
+        status, deleted = app.handle("DELETE", f"/api/drafts/{draft_id}")
+
+        assert status == 200
+        assert deleted == {"deleted": draft_id}
+        assert not record_path.exists()
+
+
+def test_delete_adventure_removes_only_its_record_assets_and_cached_parties() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        route = "/api/rulesets/dnd35-core/adventures"
+        _, created = app.handle("POST", route + "/ingest", {"text": "# Quest: Delete me"})
+        _, other = app.handle("POST", route + "/ingest", {"text": "# Quest: Keep me"})
+        adventure_id = created["adventure"]["id"]
+        other_id = other["adventure"]["id"]
+        root = Path(directory) / "adventures" / "dnd35-core"
+        assets = root / adventure_id
+        (assets / "map.png").write_bytes(b"map")
+        app._journey_parties[("dnd35-core", adventure_id, "hero")] = {}
+        app._journey_parties[("dnd35-core", other_id, "hero")] = {}
+
+        assert app.handle("DELETE", f"/api/rulesets/dark-heresy-core/adventures/{adventure_id}")[0] == 404
+        assert assets.exists()
+        status, response = app.handle("DELETE", f"{route}/{adventure_id}")
+        assert (status, response) == (200, {"deleted": adventure_id})
+        assert not assets.exists()
+        assert not (root / f"{adventure_id}.json").exists()
+        assert (root / f"{other_id}.json").exists()
+        assert ("dnd35-core", adventure_id, "hero") not in app._journey_parties
+        assert ("dnd35-core", other_id, "hero") in app._journey_parties
+        assert app.handle("DELETE", f"{route}/{adventure_id}")[0] == 404
+        assert [item["id"] for item in app.handle("GET", route)[1]["adventures"]] == [other_id]
+
+
+def test_delete_adventure_rejects_active_sessions_and_symlinked_assets() -> None:
+    with TemporaryDirectory() as directory:
+        app = _application(directory)
+        route = "/api/rulesets/dnd35-core/adventures"
+        _, created = app.handle("POST", route + "/ingest", {"text": "# Quest: Protected"})
+        adventure = created["adventure"]
+        adventure_id = adventure["id"]
+        record = Path(directory) / "adventures" / "dnd35-core" / f"{adventure_id}.json"
+        app._journey_sessions["active"] = SimpleNamespace(adventure=adventure)
+        status, error = app.handle("DELETE", f"{route}/{adventure_id}")
+        assert status == 400
+        assert "active session" in error["error"]["message"]
+        assert record.exists()
+        del app._journey_sessions["active"]
+
+        outside = Path(directory) / "unrelated"
+        outside.mkdir()
+        (outside / "keep").write_text("safe")
+        (record.parent / adventure_id / "source.txt").unlink()
+        (record.parent / adventure_id).rmdir()
+        (record.parent / adventure_id).symlink_to(outside, target_is_directory=True)
+        assert app.handle("DELETE", f"{route}/{adventure_id}")[0] == 500
+        assert record.exists()
+        assert (outside / "keep").read_text() == "safe"
 
 
 def test_draft_exposes_only_compatible_portrait_packs_without_rules_dependencies() -> None:
@@ -201,6 +1602,7 @@ def test_creation_service_lists_flows_and_runs_template_to_board() -> None:
         assert all(option["label"] and option["detail"] for option in skills_field["options"])
         assert "skill.appraise" in {option["id"] for option in skills_field["options"]}
         feats_field = flow["creation_flow"]["steps"][5]["fields"][0]
+        assert feats_field["max_selections"] == 1
         feat_options = {option["id"]: option for option in feats_field["options"]}
         assert len(feat_options) >= 100
         assert feat_options["feat.power-attack"]["label"] == "Power Attack"

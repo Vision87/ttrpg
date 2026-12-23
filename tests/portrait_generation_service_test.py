@@ -306,3 +306,53 @@ def test_portrait_image_route_does_not_follow_storage_symlinks(
     )
     assert status == 404
     assert image == b""
+
+
+def test_draft_deletion_removes_pending_candidates_and_preserves_library_asset(
+    tmp_path: Path,
+) -> None:
+    app = CharacterCreationApplication(Path.cwd(), tmp_path / "data", _PortraitGenerator())
+    draft_id = _create_draft(app)
+    status, generated = app.handle(
+        "POST",
+        f"/api/drafts/{draft_id}/portrait-candidates",
+        {"description": "A weathered traveler"},
+    )
+    assert status == 201
+    candidate_id = generated["portrait_generation"]["candidate"]["candidate_id"]
+    library_asset = app.portrait_storage.save_library_asset(
+        _IMAGE,
+        "image/png",
+        {"source": "test"},
+    )
+    candidate_directory = app.portrait_storage.root / draft_id / "candidates"
+    assert (candidate_directory / f"{candidate_id}.json").is_file()
+
+    status, deleted = app.handle("DELETE", f"/api/drafts/{draft_id}")
+
+    assert status == 200
+    assert deleted == {"deleted": draft_id}
+    assert not candidate_directory.exists()
+    assert app.store.list_drafts() == []
+    assert app.portrait_storage.read_library_asset(
+        library_asset["portrait_id"]
+    )[0] == _IMAGE
+
+
+def test_draft_deletion_failure_keeps_draft_when_candidate_cleanup_is_unsafe(
+    tmp_path: Path,
+) -> None:
+    app = CharacterCreationApplication(Path.cwd(), tmp_path / "data", _PortraitGenerator())
+    draft_id = _create_draft(app)
+    external = tmp_path / "outside"
+    external.mkdir()
+    draft_storage = app.portrait_storage.root / draft_id
+    draft_storage.mkdir(parents=True, exist_ok=True)
+    (draft_storage / "candidates").symlink_to(external, target_is_directory=True)
+
+    status, error = app.handle("DELETE", f"/api/drafts/{draft_id}")
+
+    assert status == 404
+    assert error["error"]["code"] == "not-found"
+    assert app.store.load_draft_record(draft_id)["id"] == draft_id
+    assert external.is_dir()

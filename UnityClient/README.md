@@ -23,7 +23,9 @@ python3 tools/serve_webgl.py \
 Open <http://127.0.0.1:8000>. The Unity client loads installed package flows
 from the Python service, creates or resumes a local draft, validates and saves
 the character, then starts it in the configured starter session. The initial
-packages are D&D 3.5 and Dark Heresy. Draft and character JSON records are stored
+packages are D&D 3.5 and Dark Heresy. Alternatively, choose and review a
+text or PDF journey before creating a character, assemble its party, and
+launch the reviewed starting location. Draft and character JSON records are stored
 under the selected data directory in separate `drafts/` and `characters/`
 folders; the default is `~/.universal-rpg-board/data`.
 D&D 3.5 ability scores can be rolled individually or as a complete set using
@@ -93,11 +95,14 @@ you allocate. Dark Heresy
 trained-only skills are labeled. XP-priced skill advances such as +10/+20 are
 not part of this level-one creator.
 
-D&D 3.5 feat selection includes the core SRD feat catalog. Search the list or
-switch between showing every feat with unmet prerequisites explained and
-showing only currently eligible feats. Feat titles and prerequisite metadata
-are sourced from the [D&D 3.5 SRD feat list](https://www.d20srd.org/srd/feats.htm);
-unmodeled prerequisite types are conservatively marked unavailable.
+D&D 3.5 feat selection includes the core SRD feat catalog. New characters are
+level 1 by default, so the package grants one feat selection; the feat panel
+shows the selected/remaining count and stops accepting selections when the
+allowance reaches zero. Search the list or switch between showing every feat
+with unmet prerequisites explained and showing only currently eligible feats.
+Feat titles and prerequisite metadata are sourced from the
+[D&D 3.5 SRD feat list](https://www.d20srd.org/srd/feats.htm); unmodeled
+prerequisite types are conservatively marked unavailable.
 
 ### Step summary header
 
@@ -112,9 +117,12 @@ overview of the sequence of actions in character creation.
   items vertically.
 
 
-This first path is local solo play on the configured starter session. It does
-not provide online multiplayer, in-app ruleset authoring, board selection, or
-player-adjustable application themes. Package-provided themes are applied to
+The client supports the configured starter session and local solo journeys.
+Journey map review, local model setup, and the shared narrative fallback are
+documented in the [root README](../README.md#import-and-play-a-journey).
+Active journey sessions are held in service memory and do not survive a
+restart. The client does not provide online multiplayer, in-app ruleset
+authoring, or player-adjustable application themes. Package-provided themes are applied to
 both creation and board views; character-specific appearance remains separate.
 The D&D 3.5 package uses locally bundled wood surfaces, bronze-metal control
 states, and a nine-sliced board frame. Themes with missing visual assets fall

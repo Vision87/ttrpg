@@ -5,8 +5,45 @@ using UnityEngine;
 public class SessionSnapshotDto
 {
     public string session_id;
+    public string location_id;
     public EntityDto[] entities;
     public TilemapDto tilemap;
+    public MapLinkDto[] transitions;
+    public SceneComponentDto[] scene_components;
+}
+
+[Serializable]
+public class SceneComponentDto
+{
+    public string component_id;
+    public string name;
+    public string asset_id;
+    public string resource;
+    public string certainty;
+    public PositionDto position;
+    public ProceduralMeshDto mesh;
+}
+
+[Serializable]
+public class ProceduralMeshDto
+{
+    public Vector3[] vertices;
+    public int[] triangles;
+    public string color;
+    public string[] materials;
+    public int[] triangle_materials;
+}
+
+[Serializable]
+public class JourneyMoveRequestDto
+{
+    public MapPointDto position;
+}
+
+[Serializable]
+public class JourneyTransitionRequestDto
+{
+    public int index;
 }
 
 [Serializable]
@@ -267,6 +304,753 @@ public class RulesetListDto
 }
 
 [Serializable]
+public class AdventureOptionDto
+{
+    public string id;
+    public string ruleset_id;
+    public string source_revision;
+    public string title;
+    public string description;
+    public string presentation;
+    public bool has_text_source;
+    public int required_level;
+    public int recommended_level_min;
+    public int recommended_level_max;
+    public int party_size;
+    public int party_size_max;
+    public AdventureAnalysisStagesDto analysis_stages;
+    public SceneAssetGenerationDto asset_generation;
+    public SceneDraftGenerationDto scene_generation;
+    public AcceptedSceneDto generated_scene;
+    public LocationSceneStatusDto[] location_scene_status;
+    public AdventureLocationDto[] locations;
+    public string starting_location;
+    public MapAnalysisDto map_analysis;
+    public NarrativeFallbackDto narrative_fallback;
+}
+
+[Serializable]
+public class RegenerationTargetDto
+{
+    public string target_kind;
+    public string target_id;
+    public string status;
+    public string error;
+    public string source_revision;
+    public string result_revision;
+}
+
+[Serializable]
+public class RegenerationJobDto
+{
+    public string job_id;
+    public string status;
+    public string error;
+    public string target_kind;
+    public string target_id;
+    public bool all_drafts;
+    public string source_revision;
+    public RegenerationTargetDto[] targets;
+    public string started_at;
+    public string updated_at;
+    public string finished_at;
+}
+
+[Serializable]
+public class RegenerationRequestDto
+{
+    public string target_kind;
+    public string target_id;
+    public string source_revision;
+    public bool all_drafts;
+}
+
+[Serializable]
+public class AdventureAnalysisStagesDto
+{
+    public AnalysisStageDto extraction;
+    public ImageAnalysisStageDto image_analysis;
+    public TextAnalysisStageDto text_analysis;
+    public BlueprintStageDto blueprint;
+    public NarrativeStageDto narrative_metadata;
+    public NarrativeStageDto narrative_locations;
+    public NarrativeStageDto narrative_entities;
+    public NarrativeStageDto narrative_location_evidence;
+    public NarrativeStageDto narrative_relationships;
+}
+
+[Serializable]
+public class AnalysisStageDto
+{
+    public string status;
+    public string[] depends_on;
+    public string source_revision;
+    public string provider;
+    public string model;
+    public string error;
+}
+
+[Serializable]
+public class NarrativeStageDto
+{
+    public string status;
+    public string[] depends_on;
+    public string source_revision;
+    public string provider;
+    public string model;
+    public string error;
+    public string[] warnings;
+    public NarrativeStageResultDto result;
+}
+
+[Serializable]
+public class NarrativeStageResultDto
+{
+    public NarrativeStagePayloadDto result;
+    public string provider;
+    public string model;
+    public string[] warnings;
+}
+
+[Serializable]
+public class NarrativeStagePayloadDto
+{
+    public NarrativeEntityDto[] entities;
+    public NarrativeLocationDto[] locations;
+    public NarrativeObservationDto[] observations;
+    public NarrativeRelationshipDto[] relationships;
+    public NarrativeNormalizedDto normalized;
+}
+
+[Serializable]
+public class NarrativeEntityDto
+{
+    public string id;
+    public string name;
+    public string kind;
+    public string role;
+    public string location_id;
+    public string location_resolution;
+    public string unresolved_location;
+    public string placement;
+    public NarrativeInteractionDto[] interactions;
+}
+
+[Serializable]
+public class NarrativeInteractionDto
+{
+    public string trigger;
+    public string response;
+    public BlueprintEvidenceDto evidence;
+}
+
+[Serializable]
+public class NarrativeLocationDto
+{
+    public string id;
+    public string name;
+    public string[] aliases;
+}
+
+[Serializable]
+public class NarrativeObservationDto
+{
+    public string location;
+    public string kind;
+    public string description;
+    public string placement;
+}
+
+[Serializable]
+public class NarrativeRelationshipDto
+{
+    public string from_location_id;
+    public string to_location_id;
+    public string kind;
+}
+
+[Serializable]
+public class NarrativeNormalizedDto
+{
+    public NarrativeEntityDto[] entities;
+    public NarrativeLocationDto[] locations;
+}
+
+[Serializable]
+public class LocationSceneStatusDto
+{
+    public string location_id;
+    public string location_name;
+    public string status;
+    public string error;
+    public string[] warnings;
+}
+
+[Serializable]
+public class ImageAnalysisStageDto
+{
+    public string status;
+    public string error;
+    public ImageAnalysisPageDto[] result;
+}
+
+[Serializable]
+public class ImageAnalysisPageDto
+{
+    public int page;
+    public bool relevant;
+    public string error;
+    public string provider;
+    public string model;
+}
+
+[Serializable]
+public class TextAnalysisStageDto
+{
+    public string status;
+    public string error;
+    public TextAnalysisResultDto result;
+}
+
+[Serializable]
+public class TextAnalysisResultDto
+{
+    public bool extraction_complete;
+    public string analysis_revision;
+    public TextAnalysisChunkDto[] chunks;
+}
+
+[Serializable]
+public class TextAnalysisChunkDto
+{
+    public int page;
+    public int start;
+    public int end;
+    public string passage;
+    public string error;
+    public string provider;
+    public string model;
+    public TextEvidencePageRangeDto[] page_ranges;
+    public RejectedTextObservationDto[] rejected_observations;
+}
+
+[Serializable]
+public class TextEvidencePageRangeDto
+{
+    public int start;
+    public int end;
+    public int page;
+}
+
+[Serializable]
+public class RejectedTextObservationDto
+{
+    public string id;
+    public string status;
+    public string reason;
+    public string observation_display;
+}
+
+[Serializable]
+public class EvidenceDiscardRequestDto
+{
+    public string id;
+    public string source_revision;
+    public string analysis_revision;
+    public string action;
+}
+
+[Serializable]
+public class EvidenceCorrectionRequestDto
+{
+    public string id;
+    public string source_revision;
+    public string analysis_revision;
+    public string action;
+    public string quote;
+}
+
+[Serializable]
+public class BlueprintStageDto
+{
+    public string status;
+    public string error;
+    public SceneBlueprintDto result;
+}
+
+[Serializable]
+public class SceneBlueprintDto
+{
+    public string revision;
+    public bool partial;
+    public string[] errors;
+    public BlueprintLocationDto[] locations;
+    public BlueprintLayoutDto layout;
+    public BlueprintStartingLocationDto[] starting_locations;
+    public BlueprintComponentDto[] unassigned;
+}
+
+[Serializable]
+public class BlueprintLayoutDto
+{
+    public string status;
+    public int width;
+    public int height;
+    public BlueprintSpaceDto[] spaces;
+    public BlueprintConnectionDto[] connections;
+    public BlueprintModelProvenanceDto provenance;
+}
+
+[Serializable]
+public class BlueprintModelProvenanceDto
+{
+    public string provider;
+    public string model;
+}
+
+[Serializable]
+public class BlueprintSpaceDto
+{
+    public string location_id;
+    public int x;
+    public int y;
+    public string certainty;
+}
+
+[Serializable]
+public class BlueprintConnectionDto
+{
+    public string from_location_id;
+    public string to_location_id;
+    public string certainty;
+}
+
+[Serializable]
+public class BlueprintStartingLocationDto
+{
+    public string location_id;
+    public string name;
+    public bool source_supported;
+    public BlueprintEvidenceDto[] evidence;
+}
+
+[Serializable]
+public class BlueprintLocationDto
+{
+    public string id;
+    public string name;
+    public BlueprintComponentDto[] components;
+    public BlueprintConflictDto[] conflicts;
+    public BlueprintEvidenceDto[] evidence;
+    public bool source_supported;
+}
+
+[Serializable]
+public class BlueprintComponentDto
+{
+    public string id;
+    public string kind;
+    public string description;
+    public string certainty;
+    public string verification;
+    public BlueprintEvidenceDto[] evidence;
+}
+
+[Serializable]
+public class BlueprintEvidenceDto
+{
+    public string stage;
+    public int page;
+    public string quote;
+    public string provider;
+    public string model;
+}
+
+[Serializable]
+public class BlueprintConflictDto
+{
+    public string[] observation_ids;
+    public string reason;
+    public string status;
+}
+
+[Serializable]
+public class SceneAssetReadinessDto
+{
+    public bool ready;
+    public string location_id;
+    public string[] blockers;
+    public MissingSceneAssetDto[] unresolved;
+    public SceneAssetMatchDto[] matches;
+}
+
+[Serializable]
+public class MissingSceneAssetDto
+{
+    public string component_id;
+    public string kind;
+    public string description;
+}
+
+[Serializable]
+public class SceneAssetMatchDto
+{
+    public string component_id;
+    public string asset_id;
+    public string name;
+    public string resource;
+    public string source;
+}
+
+[Serializable]
+public class SceneAssetGenerationDto
+{
+    public string status;
+    public string error;
+    public string job_id;
+    public string location_id;
+    public SceneAssetProposalDto[] proposals;
+}
+
+[Serializable]
+public class SceneAssetProposalDto
+{
+    public string proposal_id;
+    public string asset_id;
+    public string component_id;
+    public string name;
+    public string status;
+    public string location_id;
+    public ProceduralMeshDto mesh;
+    public string material;
+    public string style;
+    public string type;
+    public string provider;
+    public string model;
+}
+
+[Serializable]
+public class SceneDraftGenerationDto
+{
+    public string status;
+    public string error;
+    public string job_id;
+    public string location_id;
+    public string[] warnings;
+    public SceneDraftDto[] drafts;
+}
+
+[Serializable]
+public class SceneDraftDto
+{
+    public string draft_id;
+    public string location_id;
+    public string status;
+    public string review_status;
+    public string blueprint_revision;
+    public string geometry_certainty;
+    public string fallback_reason;
+    public SceneProvenanceDto provenance;
+    public MapGridDto grid;
+    public MapPointDto entry_anchor;
+    public ScenePlacementDto[] placements;
+}
+
+[Serializable]
+public class SceneProvenanceDto
+{
+    public string provider;
+    public string model;
+    public bool fallback;
+    public bool repair_attempted;
+    public string model_error;
+}
+
+[Serializable]
+public class ScenePlacementDto
+{
+    public string component_id;
+    public int x;
+    public int y;
+    public string certainty;
+}
+
+[Serializable]
+public class AcceptedSceneDto
+{
+    public string location_id;
+    public string review_status;
+    public string geometry_certainty;
+}
+
+[Serializable]
+public class SceneAssetReadinessRequestDto
+{
+    public string location_id;
+}
+
+[Serializable]
+public class SceneGenerationRequestDto
+{
+    public string location_id;
+}
+
+[Serializable]
+public class SceneAssetReviewRequestDto
+{
+    public string[] proposal_ids;
+    public string decision;
+}
+
+[Serializable]
+public class SceneDraftReviewRequestDto
+{
+    public string draft_id;
+    public string decision;
+    public MapGridDto grid;
+    public MapPointDto entry_anchor;
+    public ScenePlacementDto[] placements;
+}
+
+[Serializable]
+public class SceneDraftRejectRequestDto
+{
+    public string draft_id;
+    public string decision;
+}
+
+[Serializable]
+public class AdventureRecordResponseDto
+{
+    public AdventureOptionDto adventure;
+}
+
+[Serializable]
+public class SceneAssetJobDto
+{
+    public string job_id;
+    public string status;
+    public string error;
+    public SceneAssetProposalDto[] proposals;
+}
+
+[Serializable]
+public class SceneDraftJobDto
+{
+    public string job_id;
+    public string status;
+    public string error;
+    public string[] warnings;
+    public SceneDraftDto[] drafts;
+}
+
+[Serializable]
+public class NarrativeTileDto
+{
+    public int x;
+    public int y;
+    public bool walkable;
+}
+
+[Serializable]
+public class NarrativeFallbackDto
+{
+    public MapPointDto entry_anchor;
+    public MapLinkDto[] links;
+    public NarrativeTileDto[] tiles;
+}
+
+[Serializable]
+public class NarrativeFallbackReviewDto
+{
+    public bool has_entry;
+    public MapPointDto entry_anchor;
+    public MapLinkDto[] links;
+}
+
+[Serializable]
+public class AdventureReviewResponseDto
+{
+    public AdventureOptionDto adventure;
+    public NarrativeFallbackDto fallback;
+}
+
+[Serializable]
+public class AdventureTextDto
+{
+    public string text;
+    public bool complete;
+}
+
+[Serializable]
+public class MapAnalysisDto
+{
+    public string[] warnings;
+    public bool has_pdf_source;
+}
+
+[Serializable]
+public class MapAnalysisJobDto
+{
+    public string job_id;
+    public string status;
+    public string message;
+    public AdventureOptionDto adventure;
+}
+
+[Serializable]
+public class AdventureLocationDto
+{
+    public string id;
+    public string name;
+    public string status;
+    public MapSourceDto source;
+    public MapGridDto grid;
+    public MapGridHintDto grid_hint;
+    public MapPointDto entry_anchor;
+    public MapLinkDto[] links;
+    public string issue;
+}
+
+[Serializable]
+public class MapSourceDto
+{
+    public int page;
+    public int[] page_bounds;
+    public string image;
+    public int width;
+    public int height;
+}
+
+[Serializable]
+public class MapGridHintDto
+{
+    public int width;
+    public int height;
+    public int[] bounds;
+}
+
+[Serializable]
+public class MapGridDto
+{
+    public int width;
+    public int height;
+    public int[] bounds;
+    public float confidence;
+    public MapCellDto[] cells;
+    public string status;
+}
+
+[Serializable]
+public class MapCellDto
+{
+    public int x;
+    public int y;
+    public string kind;
+    public float confidence;
+}
+
+[Serializable]
+public class MapPointDto
+{
+    public int x;
+    public int y;
+}
+
+[Serializable]
+public class MapLinkDto
+{
+    public MapPointDto source;
+    public string destination_location;
+    public MapPointDto destination_entry;
+}
+
+[Serializable]
+public class MapLocationReviewDto
+{
+    public string id;
+    public string status;
+    public bool has_grid;
+    public MapGridDto grid;
+    public bool has_entry;
+    public MapPointDto entry_anchor;
+    public MapLinkDto[] links;
+}
+
+[Serializable]
+public class AdventureReviewRequestDto
+{
+    public MapLocationReviewDto[] locations;
+    public string starting_location;
+    public NarrativeFallbackReviewDto fallback;
+}
+
+[Serializable]
+public class AdventureListDto
+{
+    public AdventureOptionDto[] adventures;
+}
+
+[Serializable]
+public class IngestAdventureTextRequestDto
+{
+    public string text;
+}
+
+[Serializable]
+public class IngestAdventurePdfRequestDto
+{
+    public string pdf_base64;
+}
+
+[Serializable]
+public class AdventureIngestResponseDto
+{
+    public AdventureOptionDto adventure;
+}
+
+[Serializable]
+public class AdventurePartyRequestDto
+{
+    public string character_id;
+}
+
+[Serializable]
+public class AdventurePartySizeRequestDto
+{
+    public string character_id;
+    public int party_size;
+}
+
+[Serializable]
+public class AdventurePartyResponseDto
+{
+    public AdventurePartyDto party;
+}
+
+[Serializable]
+public class AdventurePartyDto
+{
+    public string campaign_id;
+    public string adventure_id;
+    public string primary_character_id;
+    public int primary_level;
+    public int party_size;
+    public CampaignNpcDto[] npcs;
+}
+
+[Serializable]
+public class CampaignNpcDto
+{
+    public string id;
+    public string name;
+    public string role;
+    public string description;
+    public bool player_controlled;
+    public bool alive;
+}
+
+[Serializable]
 public class CreationOptionDto
 {
     public string id;
@@ -311,6 +1095,7 @@ public class CreationFieldDto
     public int maximum_length;
     public bool required;
     public bool multiple;
+    public int max_selections;
     public AbilityRollConfigurationDto roll;
     public CreationOptionDto[] options;
 }
